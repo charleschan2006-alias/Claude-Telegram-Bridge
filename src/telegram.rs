@@ -3687,9 +3687,13 @@ pub(crate) fn finalize_settled_question_messages(
     let deadline = std::time::Instant::now() + FINALIZE_WAKE_BUDGET;
     let call_timeout = || {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
-        // Less than one agent step (250ms, `api::shared_agent`) left: stop
-        // rather than start a call that would round up past the budget.
-        (left >= Duration::from_millis(250)).then(|| left.min(timeout).min(FINALIZE_CALL_TIMEOUT))
+        // Every call gets its FULL timeout or is not started (v0.2.31): a
+        // call squeezed into the budget's leftovers timed out on a merely
+        // slow Telegram, read as a transient failure, and paused the whole
+        // sweep — a batch's last tab stayed unclosed for 30s on the real
+        // machine. Not started = resumed on the next wake.
+        let call = timeout.min(FINALIZE_CALL_TIMEOUT);
+        (left >= call).then_some(call)
     };
     // One call: `Some(true)` closed (or can never be), `Some(false)` a
     // transient failure, `None` out of budget (not attempted).
@@ -3812,9 +3816,10 @@ pub(crate) fn finalize_settled_question_messages(
 /// Telegram failure).
 const FINALIZE_PAUSE_KEY: &str = "question_finalize_paused_until";
 
-/// Per-call timeout and per-wake budget of the closing sweep.
-const FINALIZE_CALL_TIMEOUT: Duration = Duration::from_secs(2);
-const FINALIZE_WAKE_BUDGET: Duration = Duration::from_secs(2);
+/// Per-call timeout and per-wake budget of the closing sweep (v0.2.31: a
+/// budget of two full calls, so a batch's tabs close in one or two wakes).
+const FINALIZE_CALL_TIMEOUT: Duration = Duration::from_secs(3);
+const FINALIZE_WAKE_BUDGET: Duration = Duration::from_secs(6);
 
 /// A Telegram refusal that retrying cannot change (400 / 403: the message is
 /// gone, cannot be edited, is unchanged, the poll is already closed).

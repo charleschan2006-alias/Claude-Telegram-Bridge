@@ -5099,8 +5099,9 @@ pub(crate) fn mark_question_message_closed(
 }
 
 /// How long a question whose messages could not be closed (a transient
-/// Telegram failure) waits before the sweep tries again.
-pub(crate) const FINALIZE_RETRY_MS: u64 = 30_000;
+/// Telegram failure) waits before the sweep tries again (v0.2.31: 10s — the
+/// user is usually looking at the phone right after a submit).
+pub(crate) const FINALIZE_RETRY_MS: u64 = 10_000;
 
 pub(crate) fn mark_question_finalize_failed(
     conn: &Connection,
@@ -6152,11 +6153,15 @@ pub(crate) const CLAIM_LEASE_MS: u64 = 5 * 60 * 1000;
 /// Rows a cycle may take: due, undelivered, and either unclaimed or holding
 /// a claim whose lease has run out. Excluding LIVE claims keeps a batch of
 /// in-flight rows from consuming the limit that later notifications need.
+/// Rows queued in the same millisecond go out in the order they were
+/// queued (`rowid`, v0.2.30): a multi-question batch enqueues its tabs with
+/// one timestamp, and ordering those by `event_id` — which ends in a random
+/// question id — sent「第 2 问」before「第 1 问」about half the time.
 pub(crate) const DELIVER_DUE_OUTBOUND_SQL: &str = "SELECT event_id, payload_json, attempts
      FROM outbound_events
      WHERE status IN ('pending', 'failed') AND next_attempt_at <= ?1
        AND (claimed_at IS NULL OR claimed_at <= ?3)
-     ORDER BY created_at ASC, event_id ASC
+     ORDER BY created_at ASC, rowid ASC, event_id ASC
      LIMIT ?2";
 
 pub(crate) fn pending_outbound_count(conn: &Connection) -> Result<u64> {
@@ -10548,6 +10553,43 @@ mod tests {
         assert_eq!(
             left, 1,
             "a push with a transport record has reached the user"
+        );
+    }
+
+    /// v0.2.30: a batch's tabs share one enqueue timestamp; they must reach
+    /// the phone in the order queued, not in `event_id` order (whose tail
+    /// is a random question id).
+    #[test]
+    fn events_queued_in_one_millisecond_go_out_in_queue_order() {
+        let conn = create_state_db_in_memory().expect("db");
+        for key in [
+            "question:qz-first",
+            "question:qa-second",
+            "question:qm-third",
+        ] {
+            enqueue_outbound_event(
+                &conn,
+                &json!({"type": "question_request", "threadId": "thr", "eventKey": key}),
+                1000,
+                "bridge",
+            )
+            .expect("enqueue");
+        }
+        let order = std::cell::RefCell::new(Vec::new());
+        deliver_due_outbound_events(&conn, 1000, 10, None, |event| {
+            order
+                .borrow_mut()
+                .push(event["eventKey"].as_str().unwrap_or_default().to_string());
+            Ok(json!({ "ok": true }))
+        })
+        .expect("deliver");
+        assert_eq!(
+            order.into_inner(),
+            [
+                "question:qz-first",
+                "question:qa-second",
+                "question:qm-third"
+            ]
         );
     }
 
