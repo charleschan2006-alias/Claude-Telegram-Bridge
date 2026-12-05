@@ -1012,6 +1012,16 @@ pub(crate) fn init_state_db(conn: &Connection) -> Result<()> {
     ensure_column(conn, "pending_questions", "poll_vote_json", "TEXT")?;
     // Last time closing the messages failed transiently (retried later).
     ensure_column(conn, "pending_questions", "finalize_tried_at", "INTEGER")?;
+    // v0.2.30: a phone answer XTEST-typed into a terminal that the dialog
+    // never confirmed (no PostToolUse within `UNCONFIRMED_DELIVERY_MS`):
+    // `typed_at` = when a pass that typed EVERY key (and its Return) ended;
+    // `unconfirmed_at` = when the missing confirmation was noticed and the
+    // phone told; `reopened_at` = the 电脑优先 baseline after a reopen —
+    // the end of the failed pass plus the listener's publish lag, so its own
+    // XTEST keys never read as the PC's, and any later key does.
+    ensure_column(conn, "pending_questions", "typed_at", "INTEGER")?;
+    ensure_column(conn, "pending_questions", "unconfirmed_at", "INTEGER")?;
+    ensure_column(conn, "pending_questions", "reopened_at", "INTEGER")?;
     ensure_column(conn, "pending_prompts", "transcript_bytes", "INTEGER")?;
     ensure_column(conn, "pending_prompts", "notification_type", "TEXT")?;
     // WHICH INSTANCE of a prompt this row is. The id is `notify:{received_at}`
@@ -4320,7 +4330,7 @@ pub(crate) fn batch_rows(
         "SELECT question_id, batch_seq, batch_total, options_json, staged_answer,
                 delivered_at, answer, expires_at, submitted_at, inject_window,
                 inject_pid, inject_pid_start, inject_tty, multi_select, checked_json,
-                created_at
+                COALESCE(reopened_at, created_at)
          FROM pending_questions
          WHERE batch_id = ?1 AND thread_id = ?2
          ORDER BY batch_seq ASC",
@@ -4475,6 +4485,209 @@ pub(crate) fn release_batch_delivery(
     Ok(())
 }
 
+/// How long an XTEST-typed phone answer may go unconfirmed (no PostToolUse
+/// recording it) before the phone is told it probably did not land
+/// (v0.2.30). The dialog confirms within a second when the keys reach it.
+pub(crate) const UNCONFIRMED_DELIVERY_MS: u64 = 15_000;
+
+/// A delivery with no pass-end stamp (the stamp's write failed, or the
+/// daemon restarted mid-pass — Sol v0.2.30 r2) is REPORTED this long after
+/// its claim (never reopened: see `UnconfirmedDelivery::stamped`).
+pub(crate) const TYPED_FALLBACK_MS: u64 = 10_000;
+
+/// After a pass's last key, how long its XTEST keys may still be landing in
+/// the keyboard listener's record (it writes at most once a second, flushing
+/// a held-back key). A key recorded after this is a person's.
+pub(crate) const TYPED_PUBLISH_MS: u64 = 1_500;
+
+/// A pass typed every key of `question_id`'s delivery (its whole batch, or
+/// the single row) and pressed its Return: stamp when it ended, from which
+/// [`unconfirmed_xtest_deliveries`] times the dialog's confirmation and the
+/// PC's keyboard. Only the still-claimed, unanswered rows.
+pub(crate) fn mark_delivery_typed(conn: &Connection, question_id: &str, now: u64) -> Result<()> {
+    conn.execute(
+        "UPDATE pending_questions SET typed_at = ?2
+         WHERE (COALESCE(batch_id, question_id), thread_id) =
+               (SELECT COALESCE(batch_id, question_id), thread_id
+                FROM pending_questions WHERE question_id = ?1)
+           AND answer IS NULL AND delivered_at IS NOT NULL",
+        params![question_id, to_sql_i64(now)?],
+    )?;
+    Ok(())
+}
+
+/// One INTERACTIVE question (or whole batch) whose phone answer was typed
+/// into its terminal but never confirmed by the dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnconfirmedDelivery {
+    /// `batch_id`, or the question id of a row outside any batch.
+    pub(crate) key: String,
+    pub(crate) thread_id: String,
+    pub(crate) batched: bool,
+    /// When the typing pass claimed the rows (just before its first key).
+    pub(crate) delivered_at: u64,
+    /// When that pass ended, every key and its Return sent (or the claim +
+    /// [`TYPED_FALLBACK_MS`] when that was never stamped).
+    pub(crate) typed_at: u64,
+    /// The pass's end WAS stamped. Without it, nothing proves which keys in
+    /// the keyboard record were the pass's own: such a delivery is only
+    /// reported, never reopened (Sol v0.2.30 r3).
+    pub(crate) stamped: bool,
+    /// Any multi-select tab: a retype would TOGGLE ticks, so never reopened.
+    pub(crate) multi_select: bool,
+    /// The first question's text, for the notice.
+    pub(crate) question: String,
+}
+
+/// Every interactive (XTEST, `inject_tty` set) question or batch whose rows
+/// are ALL delivered, none answered, not won by the PC, not expired, no
+/// phone injection in flight, typed (`typed_at`, else claim +
+/// [`TYPED_FALLBACK_MS`]) at least `older_than_ms` ago, and not yet
+/// reported for this pass.
+/// No cap on how many: they are few, and a capped list could keep skipping
+/// the same ones while others wait (Sol v0.2.30 r1).
+pub(crate) fn unconfirmed_xtest_deliveries(
+    conn: &Connection,
+    now: u64,
+    older_than_ms: u64,
+) -> Result<Vec<UnconfirmedDelivery>> {
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(batch_id, question_id), thread_id, MAX(batch_id IS NOT NULL),
+                MAX(delivered_at), COALESCE(MAX(typed_at), MAX(delivered_at) + ?3),
+                COUNT(*) = COUNT(typed_at), MAX(COALESCE(multi_select, 0)),
+                (SELECT q.question FROM pending_questions q
+                 WHERE COALESCE(q.batch_id, q.question_id) = COALESCE(p.batch_id, p.question_id)
+                   AND q.thread_id = p.thread_id
+                 ORDER BY COALESCE(q.batch_seq, 0) ASC LIMIT 1)
+         FROM pending_questions p
+         WHERE inject_tty IS NOT NULL AND native_attach = 1
+         GROUP BY COALESCE(batch_id, question_id), thread_id
+         HAVING MAX(answer) IS NULL
+            AND COUNT(*) = COUNT(delivered_at)
+            AND COALESCE(MAX(typed_at), MAX(delivered_at) + ?3) <= ?2
+            AND MAX(pc_won_at) IS NULL
+            AND MAX(phone_typing_at) IS NULL
+            AND MIN(expires_at) > ?1
+            AND (MAX(unconfirmed_at) IS NULL
+                 OR MAX(unconfirmed_at) < COALESCE(MAX(typed_at), MAX(delivered_at) + ?3))",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![
+                to_sql_i64(now)?,
+                to_sql_i64(now.saturating_sub(older_than_ms))?,
+                to_sql_i64(TYPED_FALLBACK_MS)?
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)? != 0,
+                    row.get::<_, i64>(6)? != 0,
+                    row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(
+            |(key, thread_id, batched, delivered, typed, stamped, multi_select, question)| {
+                Ok(UnconfirmedDelivery {
+                    key,
+                    thread_id,
+                    batched,
+                    delivered_at: from_sql_i64(delivered)?,
+                    typed_at: from_sql_i64(typed)?,
+                    stamped,
+                    multi_select,
+                    question,
+                })
+            },
+        )
+        .collect()
+}
+
+/// Settle what [`unconfirmed_xtest_deliveries`] found, for exactly the
+/// delivery it saw (`delivered_at`, so a newer retype is not touched): stamp
+/// `unconfirmed_at`, and when `reopen`, clear the delivery claim, its pass
+/// stamp and a batch's submit mark so a phone re-tap types again, with the
+/// 电脑优先 baseline (`reopened_at`) at the failed pass's end plus
+/// [`TYPED_PUBLISH_MS`] — never later, so a key the person pressed since
+/// still makes it the PC's. Staged answers stay. False when the rows
+/// changed meanwhile (answered, or retyped).
+pub(crate) fn mark_unconfirmed_delivery(
+    conn: &Connection,
+    found: &UnconfirmedDelivery,
+    reopen: bool,
+    now: u64,
+) -> Result<bool> {
+    // Check, then write, in one transaction (a SAVEPOINT, so it nests in the
+    // caller's): every row still unanswered, still claimed by THIS delivery.
+    conn.execute_batch("SAVEPOINT unconfirmed")?;
+    let result = (|| -> Result<bool> {
+        let moved: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pending_questions
+             WHERE COALESCE(batch_id, question_id) = ?1 AND thread_id = ?2
+               AND (answer IS NOT NULL OR pc_won_at IS NOT NULL
+                    OR delivered_at IS NULL OR delivered_at > ?3)",
+            params![found.key, found.thread_id, to_sql_i64(found.delivered_at)?],
+            |row| row.get(0),
+        )?;
+        if moved > 0 {
+            return Ok(false);
+        }
+        let changed = if reopen {
+            conn.execute(
+                "UPDATE pending_questions
+                 SET delivered_at = NULL, submitted_at = NULL, typed_at = NULL,
+                     unconfirmed_at = ?3, reopened_at = ?4
+                 WHERE COALESCE(batch_id, question_id) = ?1 AND thread_id = ?2",
+                params![
+                    found.key,
+                    found.thread_id,
+                    to_sql_i64(now)?,
+                    to_sql_i64(found.typed_at.saturating_add(TYPED_PUBLISH_MS))?
+                ],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE pending_questions SET unconfirmed_at = ?3
+                 WHERE COALESCE(batch_id, question_id) = ?1 AND thread_id = ?2",
+                params![found.key, found.thread_id, to_sql_i64(now)?],
+            )?
+        };
+        Ok(changed > 0)
+    })();
+    match result {
+        Ok(done) => {
+            conn.execute_batch("RELEASE unconfirmed")?;
+            Ok(done)
+        }
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK TO unconfirmed; RELEASE unconfirmed");
+            Err(error)
+        }
+    }
+}
+
+/// For a question (or its batch) the sweep REOPENED: when it last proved
+/// the session silent (`unconfirmed_at`). `None` for a row never reopened.
+pub(crate) fn reopened_quiet_proof(conn: &Connection, question_id: &str) -> Result<Option<u64>> {
+    let stamp: Option<i64> = conn.query_row(
+        "SELECT MAX(unconfirmed_at) FROM pending_questions
+         WHERE (COALESCE(batch_id, question_id), thread_id) =
+               (SELECT COALESCE(batch_id, question_id), thread_id
+                FROM pending_questions WHERE question_id = ?1)
+           AND reopened_at IS NOT NULL",
+        params![question_id],
+        |row| row.get(0),
+    )?;
+    stamp.map(from_sql_i64).transpose()
+}
+
 /// The batch's Submit was pressed (a fork's auto-submit or「提交已答的」):
 /// no more reminders for it. Idempotent.
 pub(crate) fn mark_batch_submitted(
@@ -4556,7 +4769,7 @@ pub(crate) fn due_batch_reminders(
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let created_at = from_sql_i64(conn.query_row(
-            "SELECT COALESCE(MIN(created_at), 0)
+            "SELECT COALESCE(MIN(COALESCE(reopened_at, created_at)), 0)
              FROM pending_questions WHERE batch_id = ?1 AND thread_id = ?2",
             params![batch_id, thread_id],
             |row| row.get::<_, i64>(0),
@@ -5116,7 +5329,7 @@ pub(crate) fn batch_pc_won(conn: &Connection, question_id: &str) -> Result<bool>
 /// the phone ever touched it (Sol r9).
 pub(crate) fn live_batches(conn: &Connection, now: u64) -> Result<Vec<(String, String, u64)>> {
     let mut stmt = conn.prepare(
-        "SELECT MIN(question_id), thread_id, MIN(created_at)
+        "SELECT MIN(question_id), thread_id, MIN(COALESCE(reopened_at, created_at))
          FROM pending_questions
          WHERE batch_id IS NOT NULL
          GROUP BY batch_id, thread_id

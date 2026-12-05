@@ -1368,6 +1368,19 @@ fn daemon_cycle_lanes(
             );
         }
     }
+    // A phone answer typed into a terminal that its dialog never confirmed
+    // is reported and reopened for a retype (v0.2.30); queued before
+    // delivery so the notice goes out now.
+    if let Err(error) = crate::approvals::reopen_unconfirmed_deliveries(conn, now) {
+        println!(
+            "{}",
+            json!({
+                "ok": false,
+                "action": "unconfirmed_delivery_error",
+                "error": format!("{error:#}")
+            })
+        );
+    }
     // Settled questions close their phone messages (v0.2.21): buttons become
     // one line saying how it ended, polls stop taking votes. Every wake: the
     // user is looking at the phone right after a submit.

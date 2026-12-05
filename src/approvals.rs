@@ -2105,6 +2105,128 @@ pub(crate) fn enqueue_batch_reminders(conn: &rusqlite::Connection, now: u64) -> 
     }
 }
 
+/// Has `thread_id`'s transcript been written after `since_ms`? The dialog
+/// taking an answer always writes one, so a write means the session may
+/// have moved on. A transcript that cannot be found or read counts as moved
+/// (never retype on what cannot be checked).
+pub(crate) fn session_written_since(thread_id: &str, since_ms: u64) -> bool {
+    !matches!(
+        crate::claude::find_session_file(thread_id),
+        Ok(Some(file)) if file.mtime_ms <= since_ms
+    )
+}
+
+/// A reopened delivery about to be RETYPED (v0.2.30, Sol r3): the session
+/// must still be silent since the sweep proved it so — a late answer, or a
+/// move to another prompt, between the reopen and this tap would make the
+/// retype land somewhere else. True when the retype must not happen.
+pub(crate) fn reopened_session_moved(
+    conn: &rusqlite::Connection,
+    question_id: &str,
+    thread_id: &str,
+) -> bool {
+    match crate::state::reopened_quiet_proof(conn, question_id) {
+        Ok(None) => false,
+        Ok(Some(proved)) => session_written_since(thread_id, proved),
+        Err(_) => true,
+    }
+}
+
+/// A phone answer typed into an interactive session's terminal that the
+/// dialog never confirmed (v0.2.30; real machine 2026-12-05: the keys went
+/// to a window that held the X focus while the WM named the terminal
+/// active). [`crate::state::UNCONFIRMED_DELIVERY_MS`] after a pass that
+/// typed everything, with no PostToolUse, and the PC keyboard provably
+/// untouched since that pass ended (otherwise the PC is answering — leave
+/// it), the phone is told it
+/// probably did not land, and — when the session's transcript has stayed
+/// silent since the pass too — the rows are REOPENED so a re-tap (or
+/// `/threads`) types again instead of answering「已经送进对话框了」forever.
+/// A batch with a multi-select tab is only reported, never reopened: a
+/// retype would toggle its ticks back.
+pub(crate) fn reopen_unconfirmed_deliveries(
+    conn: &rusqlite::Connection,
+    now: u64,
+) -> Result<usize> {
+    let found = crate::state::unconfirmed_xtest_deliveries(
+        conn,
+        now,
+        crate::state::UNCONFIRMED_DELIVERY_MS,
+    )?;
+    if found.is_empty() {
+        return Ok(0);
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| -> Result<usize> {
+        let mut handled = 0;
+        for delivery in found {
+            if !matches!(
+                local_input_since(delivery.typed_at + crate::state::TYPED_PUBLISH_MS),
+                Some(false)
+            ) {
+                continue;
+            }
+            // The session itself silent since the CLAIM — before the first
+            // key (Sol r3: not the pass's end, which the dialog's own record
+            // of a taken answer could precede): its transcript gets a record
+            // the moment the dialog takes an answer. If anything was written
+            // since, the dialog may have taken it (a late or lost
+            // PostToolUse, Sol r2) and the session may have moved on to
+            // another prompt a retype would answer — so only tell.
+            let quiet = !session_written_since(&delivery.thread_id, delivery.delivered_at);
+            let reopen = !delivery.multi_select && quiet && delivery.stamped;
+            if !crate::state::mark_unconfirmed_delivery(conn, &delivery, reopen, now)? {
+                continue;
+            }
+            let excerpt: String = delivery.question.chars().take(40).collect();
+            let ellipsis = if delivery.question.chars().count() > 40 {
+                "…"
+            } else {
+                ""
+            };
+            let what = if delivery.batched {
+                "这组题"
+            } else {
+                "这题"
+            };
+            let next = if delivery.multi_select {
+                "这组含多选题，重打会把勾选弄反，请到电脑上作答。".to_string()
+            } else if !delivery.stamped {
+                "没能确认按键是否全部打完，为免重打出错，请到电脑上确认。".to_string()
+            } else if !reopen {
+                "会话在那之后有新动静，可能已经收下了，为免重打进别的界面，请到电脑上确认。"
+                    .to_string()
+            } else if delivery.batched {
+                format!("{what}已重新打开：再点一次任一题的选项即可重发，或用 /threads 重答。")
+            } else {
+                format!("{what}已重新打开：用 /threads 重新作答。")
+            };
+            let event = serde_json::json!({
+                "type": "bridge_notice",
+                "threadId": delivery.thread_id,
+                "observedAt": now,
+                "message": format!(
+                    "⚠️ 手机的答案已打到电脑上，但对话框 15 秒内没确认，多半没打进去（键盘焦点可能不在那个终端）。\n「{excerpt}{ellipsis}」\n{next}"
+                ),
+                "eventKey": format!("xtest-unconfirmed:{}:{}", delivery.key, delivery.delivered_at)
+            });
+            enqueue_outbound_event(conn, &event, now, "bridge")?;
+            handled += 1;
+        }
+        Ok(handled)
+    })();
+    match result {
+        Ok(handled) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(handled)
+        }
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
 /// PostToolUse(AskUserQuestion): the authoritative "this question is answered"
 /// signal for a RELEASED background fork. It CLOSES the open row so the
 /// open-prompt scan stops re-offering it and a stale phone tap dedups — even
@@ -5347,6 +5469,274 @@ mod tests {
             )
             .expect("routes");
         assert_eq!(routes, 1);
+    }
+
+    /// Rows of an interactive (XTEST) question in `thread`: a batch of
+    /// `total` tabs under `batch`, or one plain row when `batch` is None.
+    fn seed_xtest_rows(
+        conn: &rusqlite::Connection,
+        thread: &str,
+        batch: Option<&str>,
+        ids: &[&str],
+        multi_select: bool,
+    ) {
+        let terminal = crate::claude::SessionTerminal {
+            pid: 4242,
+            start: "77".into(),
+            tty: std::path::PathBuf::from("/dev/pts/9"),
+        };
+        for (seq, id) in ids.iter().enumerate() {
+            crate::state::create_pending_question(
+                conn,
+                id,
+                thread,
+                "第六臂下一步怎么做？",
+                &["a".into(), "b".into()],
+                multi_select,
+                0,
+                10_000_000,
+            )
+            .expect("create");
+            if let Some(batch) = batch {
+                crate::state::set_question_batch(conn, id, batch, seq, ids.len()).expect("batch");
+            }
+            crate::state::mark_question_xtest_window(conn, id, 77, &terminal).expect("xtest");
+        }
+    }
+
+    /// Give `thread` a transcript last written at `mtime_ms` (the sweep
+    /// reopens only when the session stayed silent since the pass).
+    fn transcript_at(projects: &std::path::Path, thread: &str, mtime_ms: u64) {
+        let dir = projects.join("-home-user-x");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join(format!("{thread}.jsonl"));
+        let file = std::fs::File::create(&path).expect("transcript");
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(mtime_ms))
+            .expect("mtime");
+    }
+
+    fn unconfirmed_notices(conn: &rusqlite::Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload_json FROM outbound_events
+                 WHERE event_type = 'bridge_notice' AND payload_json LIKE '%15 秒内没确认%'
+                 ORDER BY rowid",
+            )
+            .expect("prepare");
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .expect("query")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("rows")
+    }
+
+    /// v0.2.30 (real machine 2026-12-05): a batch typed into the terminal
+    /// that the dialog never confirmed is reopened after 15s — the phone is
+    /// told once, a re-tap may type again, and 电脑优先 restarts from the
+    /// reopen (the failed pass's own XTEST keys came before it).
+    #[test]
+    fn an_unconfirmed_batch_delivery_is_reopened_for_a_retype() {
+        let _guard = crate::state::test_env_lock();
+        let env = GateEnv::new("unconfirmed-batch", true, 30);
+        let projects = env.root.join("projects");
+        let _projects = crate::state::EnvVarGuard::set("TINYCTB_CLAUDE_PROJECTS_DIR", &projects);
+        transcript_at(&projects, "sess-x", 500);
+        let _untouched = crate::state::EnvVarGuard::set("TINYCTB_TEST_INPUT_SINCE", "untouched");
+        let conn = create_state_db(&state_db_path().expect("path")).expect("db");
+        seed_xtest_rows(&conn, "sess-x", Some("toolu-x"), &["x0", "x1"], false);
+        crate::state::stage_batch_answer(&conn, "x0", "a", 1_000).expect("stage");
+        crate::state::stage_batch_answer(&conn, "x1", "b", 1_100).expect("stage");
+        assert!(
+            crate::state::claim_batch_delivery(&conn, "toolu-x", "sess-x", 2, 2_000)
+                .expect("claim")
+        );
+        crate::state::mark_delivery_typed(&conn, "x0", 2_500).expect("typed");
+        assert_eq!(
+            reopen_unconfirmed_deliveries(&conn, 17_000).expect("early"),
+            0
+        );
+        assert_eq!(
+            reopen_unconfirmed_deliveries(&conn, 17_600).expect("due"),
+            1
+        );
+        assert_eq!(
+            reopen_unconfirmed_deliveries(&conn, 40_000).expect("again"),
+            0
+        );
+        let notices = unconfirmed_notices(&conn);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].contains("再点一次任一题的选项"),
+            "{}",
+            notices[0]
+        );
+        assert!(notices[0].contains("第六臂下一步怎么做"), "{}", notices[0]);
+        let batch = crate::state::batch_rows(&conn, "x0", 40_000)
+            .expect("rows")
+            .expect("batch");
+        assert!(!batch.submitted && batch.tabs.iter().all(|t| !t.delivered));
+        assert_eq!(
+            batch.created_at, 4_000,
+            "电脑优先 counts from the failed pass's end (+ publish lag), not the reopen"
+        );
+        assert!(
+            batch.tabs.iter().all(|t| t.staged_answer.is_some()),
+            "the staged answers survive, so one tap retypes the whole batch"
+        );
+        assert_eq!(
+            crate::state::pending_question_status(&conn, "x0", 40_000).expect("status"),
+            crate::state::QuestionStatus::Open
+        );
+        // A retype is allowed only while the session stays silent since the
+        // reopen proved it so (Sol r3).
+        assert!(!reopened_session_moved(&conn, "x1", "sess-x"));
+        transcript_at(&projects, "sess-x", 20_000);
+        assert!(reopened_session_moved(&conn, "x1", "sess-x"));
+        transcript_at(&projects, "sess-x", 500);
+        // The retype claims again; ITS lack of confirmation is reported anew.
+        assert!(
+            crate::state::claim_batch_delivery(&conn, "toolu-x", "sess-x", 2, 50_000)
+                .expect("reclaim")
+        );
+        assert_eq!(
+            reopen_unconfirmed_deliveries(&conn, 70_000).expect("not typed yet"),
+            0,
+            "a pass that has not (fully) typed is never reported"
+        );
+        crate::state::mark_delivery_typed(&conn, "x1", 50_500).expect("typed");
+        assert_eq!(
+            reopen_unconfirmed_deliveries(&conn, 66_000).expect("second"),
+            1
+        );
+        assert_eq!(unconfirmed_notices(&conn).len(), 2);
+    }
+
+    /// A single question's unconfirmed digit is reopened too (answer again
+    /// from /threads); one the PC keyboard touched after the pass, or one the
+    /// dialog confirmed, is left alone.
+    #[test]
+    fn an_unconfirmed_single_reopens_unless_the_pc_moved_or_it_was_answered() {
+        let _guard = crate::state::test_env_lock();
+        let env = GateEnv::new("unconfirmed-single", true, 30);
+        let projects = env.root.join("projects");
+        let _projects = crate::state::EnvVarGuard::set("TINYCTB_CLAUDE_PROJECTS_DIR", &projects);
+        transcript_at(&projects, "sess-s", 500);
+        transcript_at(&projects, "sess-t", 500);
+        let conn = create_state_db(&state_db_path().expect("path")).expect("db");
+        seed_xtest_rows(&conn, "sess-s", None, &["s0"], false);
+        seed_xtest_rows(&conn, "sess-t", None, &["t0"], false);
+        assert!(crate::state::claim_question_delivery(&conn, "s0", 1_000).expect("claim"));
+        assert!(crate::state::claim_question_delivery(&conn, "t0", 1_000).expect("claim"));
+        crate::state::mark_delivery_typed(&conn, "s0", 1_200).expect("typed");
+        crate::state::mark_delivery_typed(&conn, "t0", 1_200).expect("typed");
+        crate::state::record_question_answer(&conn, "t0", "a", 1_500).expect("answered");
+        {
+            let _typed = crate::state::EnvVarGuard::set("TINYCTB_TEST_INPUT_SINCE", "touched");
+            assert_eq!(reopen_unconfirmed_deliveries(&conn, 20_000).expect("pc"), 0);
+        }
+        let _untouched = crate::state::EnvVarGuard::set("TINYCTB_TEST_INPUT_SINCE", "untouched");
+        assert_eq!(
+            reopen_unconfirmed_deliveries(&conn, 21_000).expect("due"),
+            1
+        );
+        assert_eq!(
+            crate::state::pending_question_status(&conn, "s0", 21_000).expect("status"),
+            crate::state::QuestionStatus::Open
+        );
+        let notices = unconfirmed_notices(&conn);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("/threads 重新作答"), "{}", notices[0]);
+        assert_eq!(
+            crate::state::pending_question_status(&conn, "t0", 21_000).expect("status"),
+            crate::state::QuestionStatus::Answered
+        );
+    }
+
+    /// Sol v0.2.30 r2: a session that wrote to its transcript after the pass
+    /// may have taken the answer (a late or lost PostToolUse) and moved on —
+    /// told, never reopened, since a retype could answer another prompt. A
+    /// pass whose end was never stamped counts as ended 10s after its claim.
+    #[test]
+    fn an_unconfirmed_delivery_is_not_reopened_once_the_session_moved() {
+        let _guard = crate::state::test_env_lock();
+        let env = GateEnv::new("unconfirmed-moved", true, 30);
+        let projects = env.root.join("projects");
+        let _projects = crate::state::EnvVarGuard::set("TINYCTB_CLAUDE_PROJECTS_DIR", &projects);
+        let _untouched = crate::state::EnvVarGuard::set("TINYCTB_TEST_INPUT_SINCE", "untouched");
+        let conn = create_state_db(&state_db_path().expect("path")).expect("db");
+        seed_xtest_rows(&conn, "sess-v", None, &["v0"], false);
+        seed_xtest_rows(&conn, "sess-w", None, &["w0"], false);
+        transcript_at(&projects, "sess-v", 3_000);
+        transcript_at(&projects, "sess-w", 500);
+        assert!(crate::state::claim_question_delivery(&conn, "v0", 1_000).expect("claim"));
+        crate::state::mark_delivery_typed(&conn, "v0", 1_200).expect("typed");
+        // w0's pass end was never stamped: it counts as typed at 1_000 + 10s.
+        assert!(crate::state::claim_question_delivery(&conn, "w0", 1_000).expect("claim"));
+        assert_eq!(
+            reopen_unconfirmed_deliveries(&conn, 20_000).expect("v only"),
+            1
+        );
+        assert_eq!(
+            crate::state::pending_question_status(&conn, "v0", 20_000).expect("status"),
+            crate::state::QuestionStatus::Delivered,
+            "the session moved after the pass: never reopened"
+        );
+        let notices = unconfirmed_notices(&conn);
+        assert!(notices[0].contains("请到电脑上确认"), "{}", notices[0]);
+        assert_eq!(
+            crate::state::pending_question_status(&conn, "w0", 20_000).expect("status"),
+            crate::state::QuestionStatus::Delivered,
+            "not yet due by the fallback"
+        );
+        assert_eq!(
+            reopen_unconfirmed_deliveries(&conn, 26_000).expect("w due"),
+            1
+        );
+        assert_eq!(
+            crate::state::pending_question_status(&conn, "w0", 26_000).expect("status"),
+            crate::state::QuestionStatus::Delivered,
+            "an unstamped pass is reported, never reopened (Sol r3)"
+        );
+        assert!(unconfirmed_notices(&conn)
+            .iter()
+            .any(|n| n.contains("没能确认按键是否全部打完")),);
+        assert_eq!(
+            reopen_unconfirmed_deliveries(&conn, 90_000).expect("none"),
+            0
+        );
+    }
+
+    /// A multi-select tab would be TOGGLED back by a retype: such a delivery
+    /// is reported once and stays delivered (answer at the PC).
+    #[test]
+    fn an_unconfirmed_multi_select_delivery_is_reported_not_reopened() {
+        let _guard = crate::state::test_env_lock();
+        let env = GateEnv::new("unconfirmed-multi", true, 30);
+        let projects = env.root.join("projects");
+        let _projects = crate::state::EnvVarGuard::set("TINYCTB_CLAUDE_PROJECTS_DIR", &projects);
+        transcript_at(&projects, "sess-m", 500);
+        let _untouched = crate::state::EnvVarGuard::set("TINYCTB_TEST_INPUT_SINCE", "untouched");
+        let conn = create_state_db(&state_db_path().expect("path")).expect("db");
+        seed_xtest_rows(&conn, "sess-m", Some("toolu-m"), &["mm0"], true);
+        assert!(
+            crate::state::claim_batch_delivery(&conn, "toolu-m", "sess-m", 1, 1_000)
+                .expect("claim")
+        );
+        crate::state::mark_delivery_typed(&conn, "mm0", 1_500).expect("typed");
+        assert_eq!(
+            reopen_unconfirmed_deliveries(&conn, 20_000).expect("due"),
+            1
+        );
+        assert_eq!(
+            reopen_unconfirmed_deliveries(&conn, 60_000).expect("again"),
+            0
+        );
+        let notices = unconfirmed_notices(&conn);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("请到电脑上作答"), "{}", notices[0]);
+        assert_eq!(
+            crate::state::pending_question_status(&conn, "mm0", 60_000).expect("status"),
+            crate::state::QuestionStatus::Delivered
+        );
     }
 
     /// 电脑优先 (Sol r9): a batch the phone NEVER touched is still declared

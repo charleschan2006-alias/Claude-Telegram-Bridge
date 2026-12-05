@@ -2954,34 +2954,39 @@ fn inject_native_attach_answer(
                 }
             },
         };
-        return Ok(
-            match crate::fork_dialog::inject_option_via_xtest(
-                &prompt.thread_id,
-                terminal,
-                index,
-                &gates,
-            ) {
-                // Keys reached the terminal. Not an ANSWER — the PostToolUse hook
-                // records the session's own result (whichever surface won). The
-                // row was already stamped delivered by the claim, before any key.
-                crate::fork_dialog::InjectOutcome::Delivered => (
-                    format!("已把「{resolved}」送到电脑上的对话框，由它确认后记录。"),
-                    ApprovalAnswer::Delivered,
-                    false,
-                ),
-                // No key was sent (window gone / not focused / row no longer
-                // open / claim lost) — the row stays open for the keyboard, the
-                // hook, or another tap.
-                crate::fork_dialog::InjectOutcome::SubmitPending
-                | crate::fork_dialog::InjectOutcome::PartlyTyped
-                | crate::fork_dialog::InjectOutcome::Unreachable => (
-                    "没能把答案送进电脑上的对话框，请在电脑窗口作答（未记录，可重试）。"
-                        .to_string(),
-                    ApprovalAnswer::Unknown,
-                    true,
-                ),
-            },
-        );
+        if crate::approvals::reopened_session_moved(conn, question_id, &prompt.thread_id) {
+            return Ok((REOPENED_MOVED.to_string(), ApprovalAnswer::Unknown, false));
+        }
+        let outcome =
+            crate::fork_dialog::inject_option_via_xtest(&prompt.thread_id, terminal, index, &gates);
+        if outcome == crate::fork_dialog::InjectOutcome::Delivered {
+            // The pass ended: the dialog's confirmation is timed from here
+            // (an unconfirmed one is reported and reopened, v0.2.30).
+            let ended = crate::now_millis().unwrap_or(now);
+            if let Err(err) = crate::state::mark_delivery_typed(conn, question_id, ended) {
+                eprintln!("tinyctb: xtest pass end not recorded ({question_id}): {err:#}");
+            }
+        }
+        return Ok(match outcome {
+            // Keys reached the terminal. Not an ANSWER — the PostToolUse hook
+            // records the session's own result (whichever surface won). The
+            // row was already stamped delivered by the claim, before any key.
+            crate::fork_dialog::InjectOutcome::Delivered => (
+                format!("已把「{resolved}」送到电脑上的对话框，由它确认后记录。"),
+                ApprovalAnswer::Delivered,
+                false,
+            ),
+            // No key was sent (window gone / not focused / row no longer
+            // open / claim lost) — the row stays open for the keyboard, the
+            // hook, or another tap.
+            crate::fork_dialog::InjectOutcome::SubmitPending
+            | crate::fork_dialog::InjectOutcome::PartlyTyped
+            | crate::fork_dialog::InjectOutcome::Unreachable => (
+                "没能把答案送进电脑上的对话框，请在电脑窗口作答（未记录，可重试）。".to_string(),
+                ApprovalAnswer::Unknown,
+                true,
+            ),
+        });
     }
     // A tab of a multi-question call carries its tab index: the injector
     // navigates there first, so the phone may answer the tabs in any order.
@@ -3289,6 +3294,9 @@ fn type_interactive_batch(
         }
         return (PC_WON.to_string(), false);
     }
+    if crate::approvals::reopened_session_moved(conn, &first_row, &batch.thread_id) {
+        return (REOPENED_MOVED.to_string(), false);
+    }
     let pc_touched = std::cell::Cell::new(false);
     let (batch_id, thread_id, rows) = (&batch.batch_id, &batch.thread_id, batch.tabs.len());
     let first = batch.tabs[0].question_id.clone();
@@ -3339,6 +3347,14 @@ fn type_interactive_batch(
         &gates,
         &|| pc_touched.set(true),
     );
+    if outcome == crate::fork_dialog::InjectOutcome::Delivered && !pc_touched.get() {
+        // Every key and the Return went out: time the dialog's confirmation
+        // from here (an unconfirmed one is reported and reopened, v0.2.30).
+        let ended = crate::now_millis().unwrap_or(now);
+        if let Err(err) = crate::state::mark_delivery_typed(conn, &first, ended) {
+            eprintln!("tinyctb: xtest batch pass end not recorded ({batch_id}): {err:#}");
+        }
+    }
     if pc_touched.get() {
         if let Err(err) = declare_pc_won(conn, &first_row, &batch.thread_id, now) {
             eprintln!("tinyctb: pc-won not recorded: {err:#}");
@@ -3383,6 +3399,12 @@ fn type_interactive_batch(
         ),
     }
 }
+
+/// A reopened delivery whose session wrote to its transcript since the
+/// reopen (v0.2.30, Sol r3): it may have taken the first answer late, or be
+/// on another prompt — never retyped.
+const REOPENED_MOVED: &str =
+    "会话在重新打开之后有新动静（可能已经收下了答案），为免打进别的界面，这次不重打，请到电脑上确认。";
 
 /// The user's 电脑优先 rule (v0.2.20): once the PC keyboard has touched a
 /// batch the phone would have to TOGGLE, the PC has the answer.

@@ -20,7 +20,9 @@ terminal, and the keys went there — 2026-10-09).
   xtest_answer.py focus  <x_window_id> <mark>
       Send an EWMH `_NET_ACTIVE_WINDOW` ClientMessage with source=2 (which Mutter
       honours as a direct user request) and a REAL server timestamp, and wait up
-      to ~3s for the focus to land. The only slow step; sends no keys.
+      to ~3s for the focus to land — `_NET_ACTIVE_WINDOW` naming the window AND
+      the server's real input focus inside it (they can disagree, 2026-12-05).
+      The only slow step; sends no keys.
 
       The timestamp matters: Mutter only switches WORKSPACE for an activation
       that carries a real timestamp (`allow_workspace_switch = timestamp != 0`).
@@ -124,6 +126,33 @@ def _shows_mark(d, win, X, mark):
     return False
 
 
+def _focus_in(d, target):
+    """True iff the X server's REAL keyboard focus is `target` or inside it.
+
+    `_NET_ACTIVE_WINDOW` is only what the window manager last announced; XTEST
+    keys go wherever the server's input focus actually is. The two were seen
+    to disagree on the real machine (2026-12-05: the property named Chrome
+    while the focus sat in a terminal), and a pass judged by the property
+    alone typed a whole batch into somewhere else. Focus `None`/`PointerRoot`
+    (ints) or a window outside `target` reads as not focused — the WM's
+    frame included (Sol v0.2.30 r1): keys sent to a frame need not reach the
+    terminal, so a frame focus refuses (visible, retryable) rather than type
+    blind.
+    """
+    try:
+        w = d.get_input_focus().focus
+        root_id = d.screen().root.id
+        for _ in range(64):
+            if isinstance(w, int) or w is None or w.id == root_id:
+                return False
+            if w.id == target:
+                return True
+            w = w.query_tree().parent
+    except Exception:
+        return False
+    return False
+
+
 def do_find(mark):
     from Xlib import display, X
 
@@ -173,7 +202,9 @@ def do_focus(target, mark):
 
     def active():
         p = root.get_full_property(AW, X.AnyPropertyType)
-        return int(p.value[0]) if p and p.value else None
+        aw = int(p.value[0]) if p and p.value else None
+        # Active only when the server's real focus agrees (see `_focus_in`).
+        return aw if aw == target and _focus_in(d, target) else None
 
     if target not in clients():
         return 3
@@ -281,7 +312,9 @@ def _open(target, mark):
 
     def active():
         q = root.get_full_property(AW, X.AnyPropertyType)
-        return int(q.value[0]) if q and q.value else None
+        aw = int(q.value[0]) if q and q.value else None
+        # Every key's check: the WM's word AND the server's real focus.
+        return aw if aw == target and _focus_in(d, target) else None
 
     def marked():
         return _shows_mark(d, win, X, mark)
