@@ -3355,11 +3355,11 @@ mod tests {
     /// the closure, after `inject_submit_only`'s first. The walk onto Submit
     /// happens, Enter does not, and the outcome is `SubmitPending`.
     ///
-    /// The stub's `head -c N` writes its capture only once it has N bytes, so
-    /// ONE run cannot prove both halves. Two runs do: with N = 6 the capture
-    /// is exactly the two arrows (the walk happened); with N = 7 a seventh
-    /// byte — Enter — would COMPLETE the capture, so an EMPTY capture proves
-    /// no Enter was ever sent.
+    /// The stub's `head -c N` exits (and flushes) once it has N bytes, so ONE
+    /// run cannot prove both halves. Two runs do: with N = 6 the capture is
+    /// exactly the two arrows (the walk happened); with N = 7 a seventh byte —
+    /// Enter — would COMPLETE the capture, so a capture that is at most the
+    /// walk proves no Enter was ever sent.
     #[test]
     fn a_revoked_batch_gets_no_enter_even_on_its_own_submit_tab() {
         let _guard = crate::state::test_env_lock();
@@ -3392,12 +3392,17 @@ mod tests {
             "on entry, before each arrow, and right before Enter"
         );
         assert_eq!(bytes, b"\x1b[C\x1b[C".to_vec(), "walked onto Submit");
-        // Run 2 — N = 7: a seventh byte (Enter) would complete the capture;
-        // an empty capture proves Enter was withheld after the revocation.
+        // Run 2 — N = 7: a seventh byte (Enter) would complete the capture.
+        // `head` buffers its output, so what lands depends on how it ends: an
+        // EOF when attach is torn down flushes the walk (6 bytes, as on CI);
+        // a signal drops it (empty). Either way, never a 7th byte.
         let (outcome, calls, bytes) = run("noenter", 7);
         assert_eq!(outcome, InjectOutcome::SubmitPending);
         assert_eq!(calls, 4);
-        assert!(bytes.is_empty(), "a 7th byte (Enter) was sent: {bytes:?}");
+        assert!(
+            bytes.is_empty() || bytes == b"\x1b[C\x1b[C".to_vec(),
+            "a 7th byte (Enter) was sent: {bytes:?}"
+        );
     }
 
     /// A stub `claude attach` that keeps a background printer redrawing `prints`
