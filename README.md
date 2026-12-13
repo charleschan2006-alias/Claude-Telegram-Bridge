@@ -1,4 +1,4 @@
-# tinyCTB
+# Claude-Telegram-Bridge
 
 **Claude Code × Telegram away-mode Bridge.** A port of
 [codex-telegram-bridge](https://github.com/HanifCarroll/codex-telegram-bridge)
