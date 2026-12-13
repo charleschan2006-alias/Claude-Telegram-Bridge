@@ -1462,7 +1462,18 @@ pub(crate) fn run_question_gate<R: Read>(reader: &mut R, now: u64) -> Result<Val
     // to its native dialog (below), so its answer is injected rather than
     // filled. Record that decision on the row now — the one source of truth
     // the phone side reads at tap time, instead of re-guessing from /proc.
-    let native_attach = windowless && !multi_select && !options.is_empty();
+    //
+    // v0.2.33: a fork's single MULTI-select question is released too (the
+    // user, 2026-12-13: 「在终端没有弹出问题。只能手机上面看到」 — v0.2.27 let
+    // an interactive session's one out and left the fork's held, with no
+    // attach window and so no way to answer at the PC). The row is a one-tab
+    // batch (its batch key is set below), so every batch rule holds for it —
+    // the 电脑优先 rule included — and a phone vote is typed into the dialog
+    // by `fork_dialog::inject_single_checked`: the single question's dialog
+    // has no tab bar (an option list ending in a `Submit` item), so it has
+    // its own injector — verified toggles, `→` onto Submit, Return. Up to 8
+    // options, the limit a fork batch's multi-select tabs already have.
+    let native_attach = windowless && !options.is_empty() && (!multi_select || options.len() <= 8);
     // An INTERACTIVE (Window) session's single-select, non-empty question is
     // ALSO released — but into its OWN terminal's native selector, which the
     // person at the keyboard answers directly (the law: PC 永远能回答), and a
@@ -1545,18 +1556,21 @@ pub(crate) fn run_question_gate<R: Read>(reader: &mut R, now: u64) -> Result<Val
             now,
             now + phone_window.as_millis() as u64,
         )?;
-        if native_attach {
-            crate::state::mark_question_native_attach(&tx, &question_id)?;
-            crate::state::settle_stale_native_questions(&tx, &thread_id, &question_id, now)?;
-        } else if let Some((window, terminal)) = &xtest_target {
-            crate::state::mark_question_xtest_window(&tx, &question_id, *window, terminal)?;
+        if released {
+            match &xtest_target {
+                Some((window, terminal)) => {
+                    crate::state::mark_question_xtest_window(&tx, &question_id, *window, terminal)?
+                }
+                None => crate::state::mark_question_native_attach(&tx, &question_id)?,
+            }
             // The key the stale-row settle below must KEEP: a one-tab batch's
             // batch_id, else the question's own id. Keeping the bare id for a
             // batched row settled the new question itself as "answered
             // elsewhere" at once (v0.2.27 live test: the poll closed in 3s).
             let mut keep_key = question_id.clone();
             if multi_select {
-                // A one-tab batch (see `xtest_target`).
+                // A one-tab batch — a fork's (see `native_attach`) or an
+                // interactive session's (see `xtest_target`).
                 let batch_id = match payload.get("tool_use_id").and_then(Value::as_str) {
                     Some(id) if !id.is_empty() => id.to_string(),
                     _ => format!("batch-{question_id}"),
@@ -1564,13 +1578,13 @@ pub(crate) fn run_question_gate<R: Read>(reader: &mut R, now: u64) -> Result<Val
                 crate::state::set_question_batch(&tx, &question_id, &batch_id, 0, 1)?;
                 keep_key = batch_id;
             }
-            // An interactive session has AT MOST one live question at a time
-            // (the tool blocks its own turn), so normally there is no stale
-            // sibling. But if a PRIOR question's PostToolUse settle failed (a
-            // lock, a timeout, a crash), its row stays Open and its old phone
-            // button could XTEST an old option into THIS new question. Settle
-            // any older open native row now — the same invariant the fork path
-            // relies on — so a stale tap reads Answered and bails.
+            // A session has AT MOST one live question at a time (the tool
+            // blocks its own turn), so normally there is no stale sibling.
+            // But if a PRIOR question's PostToolUse settle failed (a lock, a
+            // timeout, a crash), its row stays Open and its old phone button
+            // could type an old option into THIS new question. Settle any
+            // older open native row now, so a stale tap reads Answered and
+            // bails.
             crate::state::settle_stale_native_questions(&tx, &thread_id, &keep_key, now)?;
         }
         tx.commit()?;
@@ -1653,9 +1667,9 @@ pub(crate) fn run_question_gate<R: Read>(reader: &mut R, now: u64) -> Result<Val
     // result, the gate LETS the native dialog render (returns no_opinion),
     // pops a `claude attach` window so a person at the screen can answer it
     // with the arrow keys, and leaves the phone push live — a phone tap is
-    // injected into that same dialog by the daemon. Multi-select keeps the
-    // held comma-reply path (its native dialog needs space-toggles the
-    // injector does not send yet). The window is fire-and-forget; if it
+    // injected into that same dialog by the daemon. A multi-select question
+    // goes the same way since v0.2.33 (a one-tab batch; the phone's vote is
+    // typed as verified toggles). The window is fire-and-forget; if it
     // cannot open, the phone remains the other surface.
     //
     // A question with NO options is free text: its native dialog is a text
@@ -1786,6 +1800,21 @@ fn release_question_batch(
         None
     };
     let phone_drives = windowless || xtest_target.is_some();
+    // v0.2.33 (Sol r4): a fork's tabs are typed after READING its tab bar,
+    // and the bar Claude Code 2.1.346 draws is read by columns, an answered
+    // tab by the ` ✔` after its name. A header that cannot be measured — or
+    // that carries a `✔` itself — would be misread (a tab taken for answered
+    // and the batch submitted without it). Such a call is not offered to the
+    // phone at all: every tab says to answer at the PC, where the attach
+    // window shows the dialog. An interactive session's batch is typed
+    // blind, by keys alone, and is not affected.
+    let bar_readable = !windowless
+        || questions.iter().all(|question| {
+            question
+                .get("header")
+                .and_then(Value::as_str)
+                .map_or(true, crate::fork_dialog::bar_header_is_plain)
+        });
     let mut anchor_question_id: Option<String> = None;
     let mut events = Vec::with_capacity(total + 1);
     {
@@ -1820,6 +1849,7 @@ fn release_question_batch(
             // A multi-select tab is driven too (v0.2.20): phone checkboxes,
             // then one toggle digit per ticked box.
             let injectable = phone_drives
+                && bar_readable
                 && !options.is_empty()
                 && options.len() <= if multi_select { 8 } else { 9 };
             let (question_id, buttons) = if injectable {
@@ -1859,6 +1889,10 @@ fn release_question_batch(
             let label = format!("【第 {}/{} 问】", seq + 1, total);
             let body = if injectable {
                 format!("{label}{}", question_body(&question_text, &options, false))
+            } else if phone_drives && !bar_readable {
+                format!(
+                    "{label}{question_text}\n\n（这组题的页名里有手机端量不准宽度的字符或 ✔，手机按钮驱动不了，请在电脑的对话框里作答）"
+                )
             } else if phone_drives {
                 let kind = if multi_select {
                     "多选题"
@@ -4848,6 +4882,107 @@ mod tests {
         );
     }
 
+    /// v0.2.33 (终端永远可答, the user 2026-12-13: 「在终端没有弹出问题。只能手机
+    /// 上面看到」): a background fork's single MULTI-select question is
+    /// released like its single-select one — the gate does not hold, the
+    /// native dialog renders (and the attach window pops) — as a one-tab
+    /// batch the phone's poll vote is typed into. The stale-row settle must
+    /// keep the new row (it is keyed by the batch id, not the question id).
+    #[test]
+    fn a_background_fork_releases_a_single_multi_select_question() {
+        let _guard = crate::state::test_env_lock();
+        let _env = GateEnv::new("windowless-multi", true, 30);
+        let _windowless = crate::state::EnvVarGuard::set("TINYCTB_TEST_SESSION_WINDOWLESS", "1");
+        // An older question of this fork whose PostToolUse was missed.
+        let conn = create_state_db(&state_db_path().expect("path")).expect("db");
+        crate::state::create_pending_question(
+            &conn,
+            "q-stale",
+            "sess-q",
+            "旧题？",
+            &["甲".to_string(), "乙".to_string()],
+            false,
+            1000,
+            u64::MAX / 4,
+        )
+        .expect("stale");
+        crate::state::mark_question_native_attach(&conn, "q-stale").expect("native");
+        drop(conn);
+
+        let mut payload = question_payload();
+        payload["tool_use_id"] = json!("toolu-multi-bg");
+        payload["tool_input"]["questions"][0]["multiSelect"] = json!(true);
+        let started = std::time::Instant::now();
+        assert_eq!(question_gate(payload), json!({}), "the real dialog renders");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "not held waiting for the phone: {:?}",
+            started.elapsed()
+        );
+
+        let conn = create_state_db(&state_db_path().expect("path")).expect("db");
+        #[allow(clippy::type_complexity)]
+        let (native, window, batch, seq, total, answer, created_at, expires_at): (
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+            i64,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT native_attach, inject_window, batch_id, batch_seq, batch_total, answer,
+                        created_at, expires_at
+                 FROM pending_questions WHERE thread_id = 'sess-q' AND question_id != 'q-stale'",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .expect("row");
+        assert_eq!(native, Some(1), "answered through the fork's native dialog");
+        assert_eq!(window, None, "a fork has no terminal window to type into");
+        assert_eq!(batch.as_deref(), Some("toolu-multi-bg"));
+        assert_eq!((seq, total), (Some(0), Some(1)), "a one-tab batch");
+        assert_eq!(answer, None, "the new question must stay open");
+        assert_eq!(
+            expires_at - created_at,
+            WINDOWLESS_APPROVAL_WAIT.as_millis() as i64,
+            "the phone keeps the day-long window"
+        );
+        let stale: Option<String> = conn
+            .query_row(
+                "SELECT answer FROM pending_questions WHERE question_id = 'q-stale'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("stale answer");
+        assert!(stale.is_some(), "the fork's older open question is settled");
+        let payload_json: String = conn
+            .query_row(
+                "SELECT payload_json FROM outbound_events WHERE event_type = 'question_request'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("event");
+        assert!(payload_json.contains("\"poll\":{"), "{payload_json}");
+        assert!(
+            !payload_json.contains("batchSubmit"),
+            "one question: no 「提交已答的」 message"
+        );
+    }
+
     /// A session with NO terminal window (background pty host) has nowhere
     /// to hand anything TO: the dialog would land in a pty nobody is
     /// watching and the tool would stay blocked. Measured 2026-08-17:
@@ -5315,6 +5450,82 @@ mod tests {
     fn question_gate(payload: Value) -> Value {
         let mut reader = std::io::Cursor::new(payload.to_string());
         run_question_gate(&mut reader, 1000).expect("question gate")
+    }
+
+    /// v0.2.33 (Sol r4): a fork's multi-question call whose tab names cannot
+    /// be read off the 2.1.346 bar without doubt — here one ends in the `✔`
+    /// that marks a tab answered — is not offered to the phone: no rows, no
+    /// buttons, every tab says to answer at the PC. The dialog is still
+    /// released (and the attach window popped), and the fork's older open
+    /// question is still settled.
+    #[test]
+    fn a_fork_batch_with_an_unreadable_tab_name_is_answered_at_the_pc() {
+        let _guard = crate::state::test_env_lock();
+        let _env = GateEnv::new("windowless-batch-odd", true, 30);
+        let _windowless = crate::state::EnvVarGuard::set("TINYCTB_TEST_SESSION_WINDOWLESS", "1");
+        let conn = create_state_db(&state_db_path().expect("path")).expect("db");
+        crate::state::create_pending_question(
+            &conn,
+            "q-stale",
+            "sess-q",
+            "旧题？",
+            &["甲".to_string(), "乙".to_string()],
+            false,
+            1000,
+            u64::MAX / 4,
+        )
+        .expect("stale");
+        crate::state::mark_question_native_attach(&conn, "q-stale").expect("native");
+        drop(conn);
+        let mut payload = question_payload();
+        payload["tool_use_id"] = json!("toolu-batch-odd");
+        payload["tool_input"] = json!({ "questions": [
+            { "question": "颜色？", "header": "Color",
+              "options": [{"label": "RED"}, {"label": "GREEN"}] },
+            { "question": "验收？", "header": "验收 \u{2714}",
+              "options": [{"label": "过"}, {"label": "不过"}] }
+        ]});
+        assert_eq!(
+            question_gate(payload),
+            json!({}),
+            "the dialog still renders"
+        );
+        let conn = create_state_db(&state_db_path().expect("path")).expect("db");
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pending_questions WHERE question_id != 'q-stale'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(rows, 0, "no tab is offered to the phone");
+        let stale: Option<String> = conn
+            .query_row(
+                "SELECT answer FROM pending_questions WHERE question_id = 'q-stale'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("stale");
+        assert!(
+            stale.is_some(),
+            "the older open question is settled all the same"
+        );
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload_json FROM outbound_events WHERE event_type = 'question_request'",
+            )
+            .expect("prepare");
+        let payloads: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows");
+        assert_eq!(payloads.len(), 2, "one notice per tab, no submit message");
+        for payload in &payloads {
+            assert!(payload.contains("\"notifyOnly\":true"), "{payload}");
+            assert!(payload.contains("请在电脑的对话框里作答"), "{payload}");
+            assert!(!payload.contains("callbackId"), "no buttons: {payload}");
+        }
     }
 
     /// A call with SEVERAL questions (0.2.16) on a background fork: the gate

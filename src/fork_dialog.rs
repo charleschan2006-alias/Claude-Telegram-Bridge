@@ -1400,7 +1400,11 @@ const ATTACH_SETTLE_WAIT: Duration = Duration::from_secs(3);
 /// on a real `claude attach` dialog 2026-09-03 — the earlier `Select with
 /// numbers` guess (read from a different, non-interactive selector component)
 /// never matched the interactive dialog.
-const SELECTOR_CHROME: &[u8] = b"Enter to select";
+///
+/// Matched without its first letter: Claude Code 2.1.346 lower-cased the
+/// hint line (`enter to select`, measured 2026-12-13; 2.1.340 still wrote
+/// `Enter to select`), and a fork on either version must be answerable.
+const SELECTOR_CHROME: &[u8] = b"nter to select";
 
 /// A person keys "3 ⏎" with a beat between the digit and Enter; leave the
 /// same beat so the selector's input buffer holds the digit before Enter
@@ -1580,7 +1584,221 @@ fn last_bar_arrow(frame: &[u8]) -> Option<usize> {
 
 /// Read the tab bar from a captured frame (see [`TabBar`]). `None` when no
 /// tab bar is on screen — a single-question dialog, or nothing painted yet.
+/// Both drawings of the bar are read: the `← ☐ … ✔ Submit →` one, and the
+/// `Ask  Color ✔  Size  Submit` one Claude Code draws since 2.1.340
+/// ([`ask_bar_state`])
+/// — off the last complete repaint ([`last_repaint`]).
 pub(crate) fn tab_bar_state(frame: &[u8]) -> Option<TabBar> {
+    // A dialog drawn the newer way is read the newer way ONLY (Sol v0.2.33
+    // r5): if its repaint is not whole yet, or its bar does not parse, the
+    // answer is "unreadable — read again", never a fall back to the `☐`/`☒`
+    // parser, which a `☐` and a `Submit` in the conversation above could
+    // satisfy with a bar that is not there.
+    if !ask_style(frame) {
+        return marker_bar_state(frame);
+    }
+    let repaint = last_repaint(frame)?;
+    if touches_dialog(repaint.after) {
+        return None;
+    }
+    ask_bar_state(repaint.frame)
+}
+
+/// Is the dialog on this capture drawn the newer way — its first line a
+/// bold `Ask`? Claude Code 2.1.340 and 2.1.346 draw it so (measured
+/// 2026-12-13); 2.1.335 and 2.1.330 still draw the `☐`/`☒` bar and no `Ask`.
+fn ask_style(capture: &[u8]) -> bool {
+    rfind(capture, ASK_BAR).is_some()
+}
+
+/// The part of a repaint that is the dialog itself: from its bold `Ask` on
+/// (the whole repaint when there is none). What is drawn above it is the
+/// conversation, and a task list quoted there — `1. [ ] todo`, its unstyled
+/// spaces written as cursor jumps — has the very shape of a checkbox row
+/// (Sol v0.2.33 r5): it must not be counted with the dialog's own rows.
+fn dialog_part(repaint: &[u8]) -> &[u8] {
+    &repaint[rfind(repaint, ASK_BAR).unwrap_or(0)..]
+}
+
+/// The bold `Ask` that opens the dialog's first line since Claude Code
+/// 2.1.340 — the tab bar of a multi-question dialog (`Ask  Color  Size
+/// Submit`), or `Ask · <header>` for a single question.
+const ASK_BAR: &[u8] = b"\x1b[1mAsk";
+const SGR_REVERSE: &[u8] = b"\x1b[7m";
+const SGR_REVERSE_OFF: &[u8] = b"\x1b[27m";
+/// After an answered tab's name on the 2.1.346 bar.
+const ASK_TAB_DONE: char = '\u{2714}';
+
+/// Display columns of `ch` on the bar — for the characters whose width is
+/// CERTAIN, and `None` for everything else. The 2.1.346 bar is read by
+/// columns ([`ask_bar_state`]), so a width guessed wrong would merge two
+/// tabs or split one (Sol v0.2.33 r4: a combining accent is zero columns
+/// wide). Known: printable ASCII and Latin letters, general punctuation and
+/// arrows (1 column), CJK ideographs, kana, CJK punctuation, Hangul and the
+/// full-width forms (2 columns). Not known: combining marks, emoji, symbols.
+fn bar_char_cells(ch: char) -> Option<usize> {
+    let c = ch as u32;
+    let narrow = (0x20..=0x7e).contains(&c)
+        || ((0xa1..=0x24f).contains(&c) && c != 0xad)
+        || (0x2010..=0x2027).contains(&c)
+        || (0x2030..=0x205e).contains(&c)
+        || (0x2190..=0x21ff).contains(&c);
+    let wide = (0x3000..=0x303e).contains(&c)
+        || (0x3041..=0x3096).contains(&c)
+        || (0x30a1..=0x30ff).contains(&c)
+        || (0x3400..=0x4dbf).contains(&c)
+        || (0x4e00..=0x9fff).contains(&c)
+        || (0xac00..=0xd7a3).contains(&c)
+        || (0xff01..=0xff60).contains(&c)
+        || (0xffe0..=0xffe6).contains(&c);
+    if narrow {
+        Some(1)
+    } else if wide {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// Can a tab named `header` be read off the 2.1.346 bar without doubt? Its
+/// characters must all have a certain width ([`bar_char_cells`]) and it must
+/// not hold two spaces in a row — tabs are told apart by columns — and so
+/// it cannot hold the `✔` that marks a tab answered either (a header ending
+/// in one would read as answered while it is not: Sol v0.2.33 r4). The gate
+/// asks this of every header of a fork's multi-question call BEFORE offering
+/// its tabs to the phone; a call with a header that fails is answered at the
+/// PC, and says so.
+pub(crate) fn bar_header_is_plain(header: &str) -> bool {
+    let header = header.trim();
+    !header.is_empty()
+        && !header.contains("  ")
+        && header.chars().all(|ch| bar_char_cells(ch).is_some())
+}
+
+/// The tab bar of a multi-question dialog as Claude Code draws it since
+/// 2.1.340, read off ONE repaint (measured on 2.1.340 and 2.1.346,
+/// 2026-12-13; 2.1.335 still drew the `☐`/`☒` bar):
+///
+/// ```text
+///   Ask  配色 方案 ✔  [ Toppings ✔ ]  Size  Submit
+/// ```
+///
+/// The line starts with a bold `Ask`. The CURRENT tab is in reverse video
+/// (padded by a space each side); an ANSWERED tab has ` ✔` after its name;
+/// the last tab is `Submit`. There are no `☐`/`☒` and no arrows. Unstyled
+/// spaces are written as cursor jumps (`ESC [ n G`), so tabs are told apart
+/// by COLUMNS: words of one tab (and its ✔) sit one column apart, tabs two
+/// or more. `←`/`→` clamp at the first tab and at Submit, a digit on a
+/// single-select tab answers it and moves on, a digit on a multi-select tab
+/// toggles and stays — all as before.
+///
+/// Returned in [`TabBar`]'s terms, the current tab as `☐ name` / `☒ name` /
+/// `✔ Submit`, so everything that reads a bar treats both drawings alike.
+/// `None` unless the line is a whole bar: at least one question tab, then
+/// `Submit`, exactly one tab current — and unless every character on it has
+/// a certain width ([`bar_char_cells`]). The ` ✔` is read as the answered
+/// mark; a header that itself ends in `✔` cannot be told from it, which is
+/// why the gate never offers such a call to the phone
+/// ([`bar_header_is_plain`]).
+fn ask_bar_state(render: &[u8]) -> Option<TabBar> {
+    let start = rfind(render, ASK_BAR)? + ASK_BAR.len();
+    let line = &render[start..];
+    let line = &line[..line.iter().position(|b| *b == b'\r' || *b == b'\n')?];
+    let line = std::str::from_utf8(line).ok()?;
+    // A run of text on the bar: its text, the column after its last cell,
+    // and whether it is in reverse video.
+    struct Run {
+        text: String,
+        end: usize,
+        reversed: bool,
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    // The column is unknown until the first cursor jump (one always follows
+    // `Ask`).
+    let mut col: Option<usize> = None;
+    let mut reversed = false;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(len) = csi_len(bytes, i) {
+            let seq = &bytes[i..i + len];
+            if seq == SGR_REVERSE {
+                reversed = true;
+            } else if seq == SGR_REVERSE_OFF {
+                reversed = false;
+            } else if seq.last() == Some(&b'G') {
+                col = Some(std::str::from_utf8(&seq[2..len - 1]).ok()?.parse().ok()?);
+            } else if seq.last() != Some(&b'm') {
+                // Any other cursor movement: not a line we can place.
+                return None;
+            }
+            i += len;
+            continue;
+        }
+        let ch = line[i..].chars().next()?;
+        i += ch.len_utf8();
+        let at = col?;
+        // A character of uncertain width — other than the answered mark
+        // itself — makes every column after it uncertain: not a bar we read.
+        let cells = if ch == ASK_TAB_DONE {
+            1
+        } else {
+            bar_char_cells(ch)?
+        };
+        let end = at + cells;
+        col = Some(end);
+        match runs.last_mut() {
+            // The same tab: the same video, and at most one column apart.
+            Some(run) if run.reversed == reversed && at <= run.end + 1 => {
+                if at == run.end + 1 {
+                    run.text.push(' ');
+                }
+                run.text.push(ch);
+                run.end = end;
+            }
+            _ => runs.push(Run {
+                text: ch.to_string(),
+                end,
+                reversed,
+            }),
+        }
+    }
+    // (name, answered, current); a blank run is padding, not a tab.
+    let tabs: Vec<(String, bool, bool)> = runs
+        .into_iter()
+        .filter_map(|run| {
+            let text = run.text.trim();
+            let (name, answered) = match text.strip_suffix(ASK_TAB_DONE) {
+                Some(name) => (name.trim_end(), true),
+                None => (text, false),
+            };
+            (!name.is_empty()).then(|| (name.to_string(), answered, run.reversed))
+        })
+        .collect();
+    let (submit, questions) = tabs.split_last()?;
+    if submit.0 != "Submit" || submit.1 || questions.is_empty() {
+        return None;
+    }
+    if tabs.iter().filter(|tab| tab.2).count() != 1 {
+        return None;
+    }
+    let current_index = tabs.iter().position(|tab| tab.2)?;
+    let current = match questions.get(current_index) {
+        Some((name, true, _)) => format!("\u{2612} {name}"),
+        Some((name, false, _)) => format!("\u{2610} {name}"),
+        None => "\u{2714} Submit".to_string(),
+    };
+    let answered = questions.iter().filter(|tab| tab.1).count();
+    Some(TabBar {
+        answered,
+        unanswered: questions.len() - answered,
+        current: Some(current),
+        current_index: Some(current_index),
+    })
+}
+
+/// The `← ☐ Color ☐ Size ✔ Submit →` bar (up to Claude Code 2.1.335).
+fn marker_bar_state(frame: &[u8]) -> Option<TabBar> {
     // Anchor on the LAST "Submit" (the Submit tab, or the `Submit answers` item
     // right under it) and look back over the bar, which sits within a few
     // hundred bytes before it.
@@ -1643,9 +1861,32 @@ pub(crate) fn tab_bar_state(frame: &[u8]) -> Option<TabBar> {
 /// brackets, so label or description text such as a literal `2.[]` can never
 /// pass for a box. `None` when no checkbox is on screen.
 pub(crate) fn checked_boxes(frame: &[u8]) -> Option<std::collections::BTreeSet<usize>> {
+    let rows = box_rows(frame);
+    if rows.is_empty() {
+        return None;
+    }
+    Some(
+        rows.into_iter()
+            .filter(|(_, on)| *on)
+            .map(|(i, _)| i)
+            .collect(),
+    )
+}
+
+/// Every checkbox row read off a captured frame — option index → ticked —
+/// in the shape [`checked_boxes`] describes; the LAST drawing of each row
+/// wins. A row that is absent was NOT READ: that is not the same as a row
+/// read and found clear.
+fn box_rows(frame: &[u8]) -> std::collections::BTreeMap<usize, bool> {
+    box_row_draws(&frame[last_bar_arrow(frame).unwrap_or(0)..])
+        .into_iter()
+        .collect()
+}
+
+/// Every DRAWING of a checkbox row in `seg`, in order: `(option index,
+/// ticked)`. A row repainted twice appears twice.
+fn box_row_draws(seg: &[u8]) -> Vec<(usize, bool)> {
     const TICK: &[u8] = "\u{2714}".as_bytes();
-    let start = last_bar_arrow(frame).unwrap_or(0);
-    let seg = &frame[start..];
     // Length of the CSI sequence at `at` (ESC [ params final), if any.
     let csi = |at: usize| -> Option<usize> {
         if seg.get(at) != Some(&0x1b) || seg.get(at + 1) != Some(&b'[') {
@@ -1657,7 +1898,7 @@ pub(crate) fn checked_boxes(frame: &[u8]) -> Option<std::collections::BTreeSet<u
         }
         (i < seg.len() && (0x40..=0x7e).contains(&seg[i])).then_some(i + 1 - at)
     };
-    let mut seen = std::collections::BTreeMap::new();
+    let mut seen = Vec::new();
     let mut i = 0;
     while i + 1 < seg.len() {
         let digit = seg[i];
@@ -1687,40 +1928,79 @@ pub(crate) fn checked_boxes(frame: &[u8]) -> Option<std::collections::BTreeSet<u
         };
         match ticked {
             Some(on) if seg.get(j) == Some(&b']') => {
-                // The LAST drawing of each line wins (a later repaint).
-                seen.insert(usize::from(digit - b'1'), on);
+                seen.push((usize::from(digit - b'1'), on));
                 i = j + 1;
             }
             _ => i += 1,
         }
     }
-    if seen.is_empty() {
-        return None;
-    }
-    Some(
-        seen.into_iter()
-            .filter(|(_, on)| *on)
-            .map(|(i, _)| i)
-            .collect(),
-    )
+    seen
 }
 
-/// Repaint and read the tab bar and — when `boxes` — a multi-select tab's
-/// ticked boxes FROM THE SAME CAPTURE, retrying like [`read_bar`].
+/// The tab bar and — for a multi-select tab of `boxes` options — its ticked
+/// boxes, off ONE capture.
+///
+/// On the `☐`/`☒` bar both come from the accumulated bytes, as they always
+/// have. On the 2.1.346 bar both come from the SAME repaint — the last
+/// complete one ([`last_repaint`]) — and the boxes only when it holds every
+/// option row exactly once; and if anything written after that repaint may
+/// have redrawn the dialog, the capture is unreadable (the rule of
+/// [`single_screen_state`]) and is read again.
+fn tab_screen_state(
+    capture: &[u8],
+    boxes: Option<usize>,
+) -> (Option<TabBar>, Option<std::collections::BTreeSet<usize>>) {
+    // The newer drawing is read the newer way only — see `tab_bar_state`.
+    if !ask_style(capture) {
+        let bar = marker_bar_state(capture);
+        let seen = match (&bar, boxes) {
+            (Some(_), Some(_)) => checked_boxes(capture),
+            _ => None,
+        };
+        return (bar, seen);
+    }
+    let Some(repaint) = last_repaint(capture) else {
+        return (None, None);
+    };
+    if touches_dialog(repaint.after) {
+        return (None, None);
+    }
+    let seen = boxes.and_then(|options| exact_box_rows(dialog_part(repaint.frame), options));
+    (ask_bar_state(repaint.frame), seen)
+}
+
+/// The ticked boxes of ONE render, if it draws every one of the `options`
+/// option rows exactly once: a row missing was not read (it is not "clear"),
+/// and a row drawn twice is not one render of this dialog.
+fn exact_box_rows(render: &[u8], options: usize) -> Option<std::collections::BTreeSet<usize>> {
+    let draws = box_row_draws(render);
+    let complete =
+        options > 0 && (0..options).all(|i| draws.iter().filter(|(row, _)| *row == i).count() == 1);
+    complete.then(|| {
+        draws
+            .iter()
+            .filter(|(_, on)| *on)
+            .map(|(row, _)| *row)
+            .collect()
+    })
+}
+
+/// Repaint and read the tab bar and — for a multi-select tab of `boxes`
+/// options — its ticked boxes FROM THE SAME CAPTURE, retrying like
+/// [`read_bar`].
 fn read_tab_screen(
     master: RawFd,
     key_gap: Duration,
     tries: usize,
-    boxes: bool,
+    boxes: Option<usize>,
 ) -> (Option<TabBar>, Option<std::collections::BTreeSet<usize>>) {
     let mut acc = Vec::new();
     let mut last = (None, None);
     for _ in 0..tries {
         force_repaint(master);
         acc.extend(drain_capture(master, key_gap * 6));
-        let bar = tab_bar_state(&acc);
-        let seen = if boxes { checked_boxes(&acc) } else { None };
-        let complete = bar.is_some() && (!boxes || seen.is_some());
+        let (bar, seen) = tab_screen_state(&acc, boxes);
+        let complete = bar.is_some() && (boxes.is_none() || seen.is_some());
         last = (bar, seen);
         if complete {
             break;
@@ -2023,7 +2303,7 @@ pub(crate) fn inject_option_timed_multi(
     inject_tab_digits(
         session_id,
         &[index],
-        false,
+        None,
         verify_present,
         connect_wait,
         key_gap,
@@ -2043,17 +2323,18 @@ pub(crate) fn inject_option_timed_multi(
 pub(crate) fn inject_checked_tab(
     session_id: &str,
     indexes: &[usize],
+    options: usize,
     tab: MultiTab,
     still_authorized: impl Fn() -> bool,
 ) -> Result<InjectOutcome> {
-    if indexes.is_empty() || indexes.iter().any(|i| *i >= 9) {
+    if indexes.is_empty() || indexes.iter().any(|i| *i >= 9 || *i >= options) {
         return Ok(InjectOutcome::Unreachable);
     }
     let (connect, settle) = default_waits();
     inject_tab_digits(
         session_id,
         indexes,
-        true,
+        Some(options),
         true,
         connect,
         SELECTOR_KEY_GAP,
@@ -2063,13 +2344,491 @@ pub(crate) fn inject_checked_tab(
     )
 }
 
-/// `checkboxes`: a multi-select tab — every toggle is verified on screen
-/// (see [`checked_boxes`]).
+/// The hint line of a SINGLE multi-select question's dialog while the cursor
+/// is on one of its option rows. That dialog has no tab bar and no `Enter to
+/// select` (measured on Claude Code 2.1.340 and 2.1.346, 2026-12-13):
+///
+/// ```text
+///   Ask · Toppings
+///   SMQ: pick toppings
+///   ❯ 1. [ ] ALPHA
+///     2. [✔] BRAVO
+///     3. [ ] Type something else
+///     Submit
+///   ↑/↓ to navigate · space to toggle · esc to cancel
+/// ```
+///
+/// A digit toggles its box from any option row; `→` puts the cursor on
+/// `Submit`, where the hint reads `enter to confirm` and Enter returns the
+/// ticked set. On the free-text row (`Type something else`) the hint ALSO
+/// reads `enter to confirm` (followed by `ctrl+g to edit …`), a digit is
+/// typed as TEXT and `→` does not leave the row — so nothing is typed unless
+/// this hint is the one on screen. Matched without its first letter: 2.1.340
+/// wrote `Space`, 2.1.346 `space`.
+const SINGLE_TOGGLE_HINT: &[u8] = b"pace to toggle";
+/// The hint on the `Submit` row — and on the free-text row; see
+/// [`SINGLE_TOGGLE_HINT`] and [`cursor_on_submit`].
+const SINGLE_CONFIRM_HINT: &[u8] = b"nter to confirm";
+/// How the hint line begins (`↑/↓ to navigate · …`).
+const SINGLE_HINT_LINE: &[u8] = b"to navigate";
+/// On the hint line of a MULTI-question dialog only (`←/→ to switch`).
+const TABBED_HINT: &[u8] = b"to switch";
+/// Only the free-text row's hint offers an external editor.
+const SINGLE_EDIT_HINT: &[u8] = b" to edit";
+/// The list cursor (`❯`).
+const LIST_CURSOR: &[u8] = "\u{276f}".as_bytes();
+
+/// Length of the CSI sequence (`ESC [` params final) starting at `at`, if any.
+fn csi_len(bytes: &[u8], at: usize) -> Option<usize> {
+    if bytes.get(at) != Some(&0x1b) || bytes.get(at + 1) != Some(&b'[') {
+        return None;
+    }
+    let mut i = at + 2;
+    while i < bytes.len() && (0x30..=0x3f).contains(&bytes[i]) {
+        i += 1;
+    }
+    (i < bytes.len() && (0x40..=0x7e).contains(&bytes[i])).then_some(i + 1 - at)
+}
+
+/// Is the LAST list cursor on the frame the one in front of `Submit` — only
+/// spaces and control sequences between `❯` and the word?
+fn cursor_on_submit(frame: &[u8]) -> bool {
+    let Some(at) = rfind(frame, LIST_CURSOR) else {
+        return false;
+    };
+    let mut i = at + LIST_CURSOR.len();
+    loop {
+        if frame.get(i) == Some(&b' ') {
+            i += 1;
+        } else if let Some(len) = csi_len(frame, i) {
+            i += len;
+        } else {
+            break;
+        }
+    }
+    frame[i.min(frame.len())..].starts_with(TAB_SUBMIT)
+}
+
+/// What a captured frame says about a single multi-select dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SingleScreen {
+    /// The cursor is on an option row: a digit toggles its box.
+    pub(crate) on_options: bool,
+    /// The cursor is on `Submit`: Enter returns the ticked set.
+    pub(crate) on_submit: bool,
+    /// The ticked boxes — `Some` only when EVERY one of the question's
+    /// option rows was read off this frame (Sol v0.2.33 r1): a row the
+    /// capture missed is not a row found clear, and a set built without it
+    /// would call a correct screen a mismatch. `None` = not readable.
+    pub(crate) boxes: Option<std::collections::BTreeSet<usize>>,
+}
+
+/// How a FULL repaint of the screen begins: the TUI erases the display. It
+/// does so after a window-size change — which is how every reading here asks
+/// for one ([`force_repaint`]) — and writes the whole screen again: the
+/// conversation, then the dialog, whose last line is the hint.
+const ERASE_DISPLAY: &[u8] = b"\x1b[2J";
+
+/// The last full repaint in a capture, and what was written after it.
+struct Repaint<'a> {
+    /// From the erase to the cursor-park that ends the repaint.
+    frame: &'a [u8],
+    /// Everything after it: small updates, or nothing.
+    after: &'a [u8],
+}
+
+/// The last COMPLETE full repaint in a capture: from the last
+/// [`ERASE_DISPLAY`] to the first absolute cursor position after it
+/// (`ESC [ row ; col H`). Inside a repaint the TUI moves only relatively
+/// (`CR`, `ESC [ n C/B/G`); when the screen is written it parks the cursor
+/// with absolute positions — so that sequence is the repaint's end. `None`
+/// when the capture holds no erase, or the repaint that follows the last one
+/// is not finished.
+///
+/// Both borders are control sequences the TUI itself emits: nothing in a
+/// question's text can move them (Sol v0.2.33 r3), and they are there with
+/// or without synchronized-update markers (`ESC [ ? 2026 h/l` — written only
+/// when the environment names a terminal that supports them; the daemon's
+/// attach, with its bare environment, gets none: measured 2026-12-13).
+fn last_repaint(capture: &[u8]) -> Option<Repaint<'_>> {
+    let body = &capture[rfind(capture, ERASE_DISPLAY)?..];
+    let mut i = 0;
+    while i < body.len() {
+        match csi_len(body, i) {
+            Some(len) => {
+                let seq = &body[i..i + len];
+                i += len;
+                if seq.last() == Some(&b'H') && seq.contains(&b';') {
+                    return Some(Repaint {
+                        frame: &body[..i],
+                        after: &body[i..],
+                    });
+                }
+            }
+            None => i += 1,
+        }
+    }
+    None
+}
+
+/// Could these bytes have redrawn part of the dialog — a bracket (outside a
+/// control sequence), a tick or the list cursor? A render that has none of
+/// them (a status line's clock, say) leaves the dialog as it was drawn.
+fn touches_dialog(bytes: &[u8]) -> bool {
+    const TICK: &[u8] = "\u{2714}".as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(len) = csi_len(bytes, i) {
+            i += len;
+            continue;
+        }
+        if matches!(bytes[i], b'[' | b']')
+            || bytes[i..].starts_with(TICK)
+            || bytes[i..].starts_with(LIST_CURSOR)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Read a single multi-select dialog off a capture. `options` is how many
+/// options the question has. `None` when the capture holds no complete
+/// repaint, or that repaint does not show the dialog's hint.
+///
+/// Only ONE repaint is read, never a mix (Sol v0.2.33 r1–r3): the last
+/// complete one ([`last_repaint`]). Within it the dialog's own hint is the
+/// last one (its bottom line) and every option row is drawn once. The
+/// reading is `boxes: None` (unreadable — read again) when that repaint does
+/// not hold every option row exactly once, or when anything written after
+/// it may have redrawn part of the dialog.
+pub(crate) fn single_screen_state(capture: &[u8], options: usize) -> Option<SingleScreen> {
+    let repaint = last_repaint(capture)?;
+    let mut screen = single_render_state(repaint.frame, options)?;
+    if touches_dialog(repaint.after) {
+        screen.boxes = None;
+    }
+    Some(screen)
+}
+
+/// [`single_screen_state`] for the bytes of ONE repaint.
+fn single_render_state(render: &[u8], options: usize) -> Option<SingleScreen> {
+    // The LAST hint in the render is the dialog's own bottom line; the same
+    // words in an option's description are drawn above it.
+    let toggle = rfind(render, SINGLE_TOGGLE_HINT);
+    let confirm = rfind(render, SINGLE_CONFIRM_HINT);
+    let hint_at = toggle.max(confirm)?;
+    // A MULTI-question dialog's multi-select tab ends in the same toggle
+    // hint, but its hint line offers `←/→ to switch` first (measured on
+    // 2.1.346: `↑/↓ to navigate · ←/→ to switch · space to toggle · …`).
+    // That dialog is never this question's. Only the hint line itself is
+    // looked at — from its `to navigate` on — not the text above it.
+    let line_from = rfind(&render[..hint_at], SINGLE_HINT_LINE).unwrap_or(hint_at);
+    if rfind(&render[line_from..hint_at], TABBED_HINT).is_some() {
+        return None;
+    }
+    let on_options = toggle > confirm;
+    let on_submit = confirm > toggle
+        && rfind(&render[hint_at..], SINGLE_EDIT_HINT).is_none()
+        && cursor_on_submit(render);
+    Some(SingleScreen {
+        on_options,
+        on_submit,
+        boxes: exact_box_rows(dialog_part(render), options),
+    })
+}
+
+/// How many repaints a reading of the single dialog may take.
+const SINGLE_READ_TRIES: usize = 4;
+
+/// Repaint and read the single multi-select dialog. Each try is judged on
+/// ITS OWN capture — never on bytes kept from an earlier try, whose rows
+/// could be stale (Sol v0.2.33 r1) — and a capture counts only when it holds
+/// the hint AND every option row; anything less is read again. Returns the
+/// first complete reading, else the last incomplete one (`boxes: None`, or
+/// `None` when no dialog was seen at all).
+fn read_single_screen(master: RawFd, key_gap: Duration, options: usize) -> Option<SingleScreen> {
+    let mut last = None;
+    for _ in 0..SINGLE_READ_TRIES {
+        force_repaint(master);
+        let capture = drain_capture(master, key_gap * 6);
+        last = single_screen_state(&capture, options);
+        if last.as_ref().is_some_and(|s| s.boxes.is_some()) {
+            break;
+        }
+    }
+    last
+}
+
+/// A background fork's SINGLE multi-select question (v0.2.33): tick the
+/// phone's boxes in its dialog and submit it. See [`SINGLE_TOGGLE_HINT`] for
+/// the dialog. Every step is read back off the screen before the next:
+///
+/// 1. the dialog is up, with the cursor on an option row and every box
+///    verifiably clear (a toggle is relative — a box the keyboard ticked
+///    would be flipped off) — otherwise nothing is typed: `Unreachable`;
+/// 2. one digit per ticked option, the boxes on screen equal to the set typed
+///    so far after each — otherwise `PartlyTyped` (never retyped, the PC has
+///    the question);
+/// 3. `→`, then the cursor is on `Submit` with exactly our boxes ticked, then
+///    Enter — otherwise `SubmitPending` (the ticks are in; only the Submit is
+///    owed, see [`inject_single_submit_only`]).
+///
+/// `still_authorized` is asked before every key, as for a batch tab.
+pub(crate) fn inject_single_checked(
+    session_id: &str,
+    indexes: &[usize],
+    options: usize,
+    still_authorized: impl Fn() -> bool,
+) -> Result<InjectOutcome> {
+    let (connect, settle) = default_waits();
+    inject_single_checked_timed(
+        session_id,
+        indexes,
+        options,
+        connect,
+        SELECTOR_KEY_GAP,
+        settle,
+        still_authorized,
+    )
+}
+
+fn inject_single_checked_timed(
+    session_id: &str,
+    indexes: &[usize],
+    options: usize,
+    connect_wait: Duration,
+    key_gap: Duration,
+    settle_wait: Duration,
+    still_authorized: impl Fn() -> bool,
+) -> Result<InjectOutcome> {
+    if indexes.is_empty() || indexes.iter().any(|i| *i >= 9 || *i >= options) {
+        return Ok(InjectOutcome::Unreachable);
+    }
+    with_attach_pty(session_id, |master| {
+        let (intro, present) =
+            wait_for_frame(master, connect_wait, Some(SINGLE_REPAINT_EVERY), |acc| {
+                single_screen_state(acc, options).is_some()
+            });
+        if !present {
+            ilog(format!(
+                "inject-single {}: intro {}B no dialog -> Unreachable",
+                short_id(session_id),
+                intro.len(),
+            ));
+            return Ok(InjectOutcome::Unreachable);
+        }
+        // The wait may have taken seconds: the row's status is the question
+        // identity the screen cannot give (see `inject_tab_digits`).
+        if !still_authorized() {
+            ilog(format!(
+                "inject-single {}: question no longer the fork's open one -> Unreachable",
+                short_id(session_id),
+            ));
+            return Ok(InjectOutcome::Unreachable);
+        }
+        let clear = std::collections::BTreeSet::new();
+        let screen = read_single_screen(master, key_gap, options);
+        if !matches!(&screen, Some(s) if s.on_options && s.boxes.as_ref() == Some(&clear)) {
+            ilog(format!(
+                "inject-single {}: not a clear dialog with the cursor on an option ({screen:?}) -> Unreachable",
+                short_id(session_id),
+            ));
+            return Ok(InjectOutcome::Unreachable);
+        }
+        // The LAST check before the first digit is the authorization: it
+        // follows the screen read, so a key pressed at the PC during that
+        // read is caught by the caller's fence here.
+        if !still_authorized() {
+            ilog(format!(
+                "inject-single {}: revoked after the screen read -> Unreachable",
+                short_id(session_id),
+            ));
+            return Ok(InjectOutcome::Unreachable);
+        }
+        let mut expected = std::collections::BTreeSet::new();
+        for (n, index) in indexes.iter().enumerate() {
+            // A toggle already went in: any doubt from here on is
+            // `PartlyTyped` — the PC gets the question, nothing is retyped.
+            if n > 0 && !still_authorized() {
+                ilog(format!(
+                    "inject-single {}: revoked after {n} toggles -> PartlyTyped",
+                    short_id(session_id),
+                ));
+                return Ok(InjectOutcome::PartlyTyped);
+            }
+            if let Err(err) = write_all(master, &option_digits(*index)) {
+                if n == 0 {
+                    return Err(err);
+                }
+                ilog(format!(
+                    "inject-single {}: toggles cut short after {n} ({err}) -> PartlyTyped",
+                    short_id(session_id),
+                ));
+                return Ok(InjectOutcome::PartlyTyped);
+            }
+            drain_capture(master, key_gap);
+            expected.insert(*index);
+            let screen = read_single_screen(master, key_gap, options);
+            if !matches!(&screen, Some(s) if s.on_options && s.boxes.as_ref() == Some(&expected)) {
+                ilog(format!(
+                    "inject-single {}: after toggle {}: {screen:?} != expected {expected:?} -> PartlyTyped",
+                    short_id(session_id),
+                    n + 1,
+                ));
+                return Ok(InjectOutcome::PartlyTyped);
+            }
+        }
+        Ok(submit_single(
+            master,
+            session_id,
+            &expected,
+            options,
+            false,
+            key_gap,
+            settle_wait,
+            &still_authorized,
+        ))
+    })
+}
+
+/// Submit a single multi-select dialog whose boxes are exactly `expected`:
+/// `→` onto `Submit` (unless the cursor is `already_there`), CONFIRM on
+/// screen that the cursor is on `Submit` and the boxes are still ours, then
+/// Enter. Enter is never sent blind — on the free-text row it would not
+/// submit, and after a tick changed at the keyboard the answer is the PC's.
+#[allow(clippy::too_many_arguments)]
+fn submit_single(
+    master: RawFd,
+    session_id: &str,
+    expected: &std::collections::BTreeSet<usize>,
+    options: usize,
+    already_there: bool,
+    key_gap: Duration,
+    settle_wait: Duration,
+    still_authorized: &dyn Fn() -> bool,
+) -> InjectOutcome {
+    if !already_there {
+        if !still_authorized() {
+            ilog(format!(
+                "inject-single {}: revoked before the walk to Submit -> SubmitPending",
+                short_id(session_id),
+            ));
+            return InjectOutcome::SubmitPending;
+        }
+        if let Err(err) = write_all(master, KEY_RIGHT) {
+            ilog(format!(
+                "inject-single {}: walk to Submit failed ({err}) -> SubmitPending",
+                short_id(session_id),
+            ));
+            return InjectOutcome::SubmitPending;
+        }
+        drain_capture(master, key_gap);
+    }
+    let screen = read_single_screen(master, key_gap, options);
+    if !matches!(&screen, Some(s) if s.on_submit && s.boxes.as_ref() == Some(expected)) {
+        ilog(format!(
+            "inject-single {}: not on Submit with our boxes ({screen:?}, expected {expected:?}) -> Enter withheld -> SubmitPending",
+            short_id(session_id),
+        ));
+        return InjectOutcome::SubmitPending;
+    }
+    if !still_authorized() {
+        ilog(format!(
+            "inject-single {}: revoked right before submit -> Enter withheld -> SubmitPending",
+            short_id(session_id),
+        ));
+        return InjectOutcome::SubmitPending;
+    }
+    match write_all(master, b"\r") {
+        Ok(()) => {
+            ENTER_SENT.with(|sent| sent.set(true));
+            ilog(format!(
+                "inject-single {}: {expected:?} ticked -> submitted -> Delivered",
+                short_id(session_id),
+            ));
+            drain_capture(master, settle_wait);
+            InjectOutcome::Delivered
+        }
+        Err(err) => {
+            ilog(format!(
+                "inject-single {}: submit enter failed ({err}) -> SubmitPending",
+                short_id(session_id),
+            ));
+            InjectOutcome::SubmitPending
+        }
+    }
+}
+
+/// Submit-only recovery for a fork's single multi-select question whose
+/// ticks went in but whose Submit was never confirmed (`SubmitPending`):
+/// attach, and if the dialog still shows EXACTLY the boxes the phone ticked
+/// (`indexes`), put the cursor on `Submit` and press Enter. NOTHING is
+/// retyped. `Unreachable` (retryable) when the dialog is not up, shows other
+/// boxes, has its cursor on the free-text row, or cannot be read.
+pub(crate) fn inject_single_submit_only(
+    session_id: &str,
+    indexes: &[usize],
+    options: usize,
+    still_authorized: impl Fn() -> bool,
+) -> Result<InjectOutcome> {
+    let (connect, settle) = default_waits();
+    let expected: std::collections::BTreeSet<usize> = indexes.iter().copied().collect();
+    if expected.is_empty() || expected.iter().any(|i| *i >= options) {
+        return Ok(InjectOutcome::Unreachable);
+    }
+    with_attach_pty(session_id, |master| {
+        let (intro, present) = wait_for_frame(master, connect, Some(SINGLE_REPAINT_EVERY), |acc| {
+            single_screen_state(acc, options).is_some()
+        });
+        if !present {
+            ilog(format!(
+                "submit-single {}: intro {}B no dialog -> Unreachable",
+                short_id(session_id),
+                intro.len(),
+            ));
+            return Ok(InjectOutcome::Unreachable);
+        }
+        if !still_authorized() {
+            ilog(format!(
+                "submit-single {}: not authorized -> Unreachable",
+                short_id(session_id),
+            ));
+            return Ok(InjectOutcome::Unreachable);
+        }
+        let screen = read_single_screen(master, SELECTOR_KEY_GAP, options);
+        let already_there = match &screen {
+            Some(s) if s.boxes.as_ref() == Some(&expected) && s.on_submit => true,
+            Some(s) if s.boxes.as_ref() == Some(&expected) && s.on_options => false,
+            _ => {
+                ilog(format!(
+                    "submit-single {}: not our ticked dialog ({screen:?}, expected {expected:?}) -> Unreachable",
+                    short_id(session_id),
+                ));
+                return Ok(InjectOutcome::Unreachable);
+            }
+        };
+        Ok(submit_single(
+            master,
+            session_id,
+            &expected,
+            options,
+            already_there,
+            SELECTOR_KEY_GAP,
+            settle,
+            &still_authorized,
+        ))
+    })
+}
+
+/// `checkboxes`: a multi-select tab of that many options — every toggle is
+/// verified on screen (see [`tab_screen_state`]).
 #[allow(clippy::too_many_arguments)]
 fn inject_tab_digits(
     session_id: &str,
     indexes: &[usize],
-    checkboxes: bool,
+    checkboxes: Option<usize>,
     verify_present: bool,
     connect_wait: Duration,
     key_gap: Duration,
@@ -2228,7 +2987,7 @@ fn inject_tab_digits(
             // A multi-select tab starts from a VERIFIED clean slate — every box
             // on screen unticked (Sol r4): a toggle is relative, so a box the
             // keyboard ticked would be flipped off.
-            if checkboxes && boxes.as_ref() != Some(&std::collections::BTreeSet::new()) {
+            if checkboxes.is_some() && boxes.as_ref() != Some(&std::collections::BTreeSet::new()) {
                 ilog(format!(
                     "inject {}: tab {}/{} boxes not verifiably clear ({boxes:?}) -> Unreachable",
                     short_id(session_id),
@@ -2286,9 +3045,9 @@ fn inject_tab_digits(
                 // the keyboard flipped, a tab switch, or an unreadable screen
                 // stops here — before any further toggle and before the batch
                 // could be submitted.
-                if checkboxes {
+                if checkboxes.is_some() {
                     expected.insert(*index);
-                    let (bar, seen) = read_tab_screen(master, key_gap, 3, true);
+                    let (bar, seen) = read_tab_screen(master, key_gap, 3, checkboxes);
                     let on_tab = matches!(
                         &bar,
                         Some(b) if b.answered + b.unanswered == tab.total
@@ -2671,13 +3430,45 @@ fn wait_for_chrome(master: RawFd, budget: Duration, also_submit_tab: bool) -> (V
     // `also_submit_tab`: the tab-bar-verifying paths also accept a dialog
     // parked on its Submit tab (see `submit_tab_present`); the single-question
     // path must not, since it types on presence alone.
-    let hit = |acc: &[u8]| dialog_present(acc) || (also_submit_tab && submit_tab_present(acc));
+    // A multi-select TAB of the 2.1.346 dialog shows `space to toggle` in
+    // place of the select hint; like the Submit tab it counts only for the
+    // paths that verify the tab bar before typing.
+    wait_for_frame(master, budget, None, |acc| {
+        dialog_present(acc)
+            || (also_submit_tab
+                && (submit_tab_present(acc) || rfind(acc, SINGLE_TOGGLE_HINT).is_some()))
+    })
+}
+
+/// How often the wait for a single multi-select dialog asks for a fresh full
+/// repaint. A dialog painted piecemeal — while the model is still writing it,
+/// or while attach is still connecting — has its hint line broken up by
+/// cursor moves (`spa·e to toggle`, measured 2026-12-13), and only a full
+/// repaint writes it whole.
+const SINGLE_REPAINT_EVERY: Duration = Duration::from_secs(1);
+
+/// [`wait_for_chrome`] for any live-dialog signature `hit`. With `renudge`,
+/// a fresh full repaint is asked for at that interval for as long as the
+/// wait lasts (not only once at the start), and what was captured before it
+/// is dropped — the repaint draws the whole screen again.
+fn wait_for_frame(
+    master: RawFd,
+    budget: Duration,
+    renudge: Option<Duration>,
+    hit: impl Fn(&[u8]) -> bool,
+) -> (Vec<u8>, bool) {
     let deadline = Instant::now() + budget;
     let mut acc = Vec::new();
     let mut buf = [0u8; 8192];
     // Nudge one repaint in case the dialog painted before we began draining.
     force_repaint(master);
+    let mut nudged_at = Instant::now();
     while Instant::now() < deadline {
+        if renudge.is_some_and(|every| nudged_at.elapsed() >= every) {
+            acc.clear();
+            force_repaint(master);
+            nudged_at = Instant::now();
+        }
         let mut pfd = libc::pollfd {
             fd: master,
             events: libc::POLLIN,
@@ -2719,7 +3510,7 @@ fn ilog(msg: String) {
 fn ilog(_msg: String) {}
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2913,7 +3704,7 @@ mod tests {
     /// The stub's `head -c N` writes the captured keys only once it has N
     /// bytes OR the pty closes — which happens asynchronously after the
     /// injector returns. Wait (briefly) for the file to reach `want` bytes.
-    fn read_keys(capture: &std::path::Path, want: usize) -> Vec<u8> {
+    pub(crate) fn read_keys(capture: &std::path::Path, want: usize) -> Vec<u8> {
         for _ in 0..100 {
             let keys = std::fs::read(capture).unwrap_or_default();
             if keys.len() >= want {
@@ -2967,7 +3758,7 @@ mod tests {
     /// A stub `claude attach` whose screen changes as keys arrive: it shows
     /// `stages[0].0` until `stages[0].1` bytes were read, then `stages[1].0`,
     /// and so on; every byte read is appended to `capture`.
-    fn staged_attach_stub(
+    pub(crate) fn staged_attach_stub(
         dir: &std::path::Path,
         stages: &[(String, usize)],
         capture: &std::path::Path,
@@ -3065,7 +3856,7 @@ mod tests {
         let outcome = inject_tab_digits(
             "sess-x",
             &[0, 2],
-            true,
+            Some(3),
             true,
             Duration::from_millis(400),
             Duration::from_millis(120),
@@ -3102,7 +3893,7 @@ mod tests {
         let outcome = inject_tab_digits(
             "sess-x",
             &[0, 2],
-            true,
+            Some(3),
             true,
             Duration::from_millis(400),
             Duration::from_millis(120),
@@ -3137,7 +3928,7 @@ mod tests {
         let outcome = inject_tab_digits(
             "sess-x",
             &[0, 2],
-            true,
+            Some(3),
             true,
             Duration::from_millis(400),
             Duration::from_millis(120),
@@ -3174,7 +3965,7 @@ mod tests {
         let outcome = inject_tab_digits(
             "sess-x",
             &[0, 2],
-            true,
+            Some(3),
             true,
             Duration::from_millis(400),
             Duration::from_millis(120),
@@ -3904,5 +4695,914 @@ mod tests {
         std::env::set_var("TINYCTB_TEST_CAPTURE_WINDOW", "none");
         assert_eq!(capture_active_terminal_window(), None);
         std::env::remove_var("TINYCTB_TEST_CAPTURE_WINDOW");
+    }
+
+    // ---- v0.2.33: a fork's SINGLE multi-select question ------------------
+
+    /// REAL repaint bytes of a single multi-select dialog (Claude Code
+    /// 2.1.346, 2026-12-13; from `Ask` to the end of the hint line): nothing
+    /// ticked, the cursor on option 1.
+    const SINGLE_REAL_CLEAR: &[u8] = b"Ask\x1b[22m\x1b[38;2;153;153;153m \xc2\xb7 \x1b[39mToppings\r\x1b[2C\x1b[2BSMQ:\x1b[8Gpick\x1b[13Gtoppings\r\x1b[2C\x1b[1B\x1b[38;2;177;185;249m\xe2\x9d\xaf\x1b[5G\x1b[38;2;153;153;153m1.\x1b[8G\x1b[39m[\x1b[10G]\x1b[12G\x1b[38;2;177;185;249mALPHA\r\x1b[11C\x1b[1B\x1b[38;2;153;153;153mAlpha topping\r\x1b[4C\x1b[1B2.\x1b[8G\x1b[39m[\x1b[10G]\x1b[12GBRAVO\r\x1b[11C\x1b[1B\x1b[38;2;153;153;153mBravo topping\r\x1b[4C\x1b[1B3.\x1b[8G\x1b[39m[\x1b[10G]\x1b[12GCHARLIE\r\x1b[11C\x1b[1B\x1b[38;2;153;153;153mCharlie topping\r\x1b[4C\x1b[1B4. \x1b[39m[\x1b[10G]\x1b[12G\x1b[38;2;153;153;153mType something else\r\x1b[7C\x1b[1B\x1b[39m\x1b[1mSubmit\r\x1b[2C\x1b[2B\x1b[22m\x1b[38;2;153;153;153m\xe2\x86\x91/\xe2\x86\x93 to navigate \xc2\xb7 space to toggle \xc2\xb7 esc to cancel";
+    /// The same dialog after `1` and `3`: options 1 and 3 ticked.
+    const SINGLE_REAL_TICKED: &[u8] = b"Ask\x1b[22m\x1b[38;2;153;153;153m \xc2\xb7 \x1b[39mToppings\r\x1b[2C\x1b[2BSMQ:\x1b[8Gpick\x1b[13Gtoppings\r\x1b[2C\x1b[1B\x1b[38;2;177;185;249m\xe2\x9d\xaf\x1b[5G\x1b[38;2;153;153;153m1.\x1b[8G\x1b[38;2;78;186;101m[\xe2\x9c\x94]\x1b[12G\x1b[38;2;177;185;249mALPHA\r\x1b[11C\x1b[1B\x1b[38;2;153;153;153mAlpha topping\r\x1b[4C\x1b[1B2.\x1b[8G\x1b[39m[\x1b[10G]\x1b[12GBRAVO\r\x1b[11C\x1b[1B\x1b[38;2;153;153;153mBravo topping\r\x1b[4C\x1b[1B3.\x1b[8G\x1b[38;2;78;186;101m[\xe2\x9c\x94]\x1b[12G\x1b[39mCHARLIE\r\x1b[11C\x1b[1B\x1b[38;2;153;153;153mCharlie topping\r\x1b[4C\x1b[1B4. \x1b[39m[\x1b[10G]\x1b[12G\x1b[38;2;153;153;153mType something else\r\x1b[7C\x1b[1B\x1b[39m\x1b[1mSubmit\r\x1b[2C\x1b[2B\x1b[22m\x1b[38;2;153;153;153m\xe2\x86\x91/\xe2\x86\x93 to navigate \xc2\xb7 space to toggle \xc2\xb7 esc to cancel";
+    /// Then `→`: the cursor on `Submit`.
+    const SINGLE_REAL_ON_SUBMIT: &[u8] = b"Ask\x1b[22m\x1b[38;2;153;153;153m \xc2\xb7 \x1b[39mToppings\r\x1b[2C\x1b[2BSMQ:\x1b[8Gpick\x1b[13Gtoppings\r\x1b[4C\x1b[1B\x1b[38;2;153;153;153m1.\x1b[8G\x1b[38;2;78;186;101m[\xe2\x9c\x94]\x1b[12G\x1b[39mALPHA\r\x1b[11C\x1b[1B\x1b[38;2;153;153;153mAlpha topping\r\x1b[4C\x1b[1B2.\x1b[8G\x1b[39m[\x1b[10G]\x1b[12GBRAVO\r\x1b[11C\x1b[1B\x1b[38;2;153;153;153mBravo topping\r\x1b[4C\x1b[1B3.\x1b[8G\x1b[38;2;78;186;101m[\xe2\x9c\x94]\x1b[12G\x1b[39mCHARLIE\r\x1b[11C\x1b[1B\x1b[38;2;153;153;153mCharlie topping\r\x1b[4C\x1b[1B4. \x1b[39m[\x1b[10G]\x1b[12G\x1b[38;2;153;153;153mType something else\r\x1b[2C\x1b[1B\x1b[38;2;177;185;249m\xe2\x9d\xaf\x1b[8G\x1b[1mSubmit\r\x1b[2C\x1b[2B\x1b[22m\x1b[38;2;153;153;153m\xe2\x86\x91/\xe2\x86\x93 to navigate \xc2\xb7 enter to confirm \xc2\xb7 esc to cancel";
+    /// A fresh dialog with the cursor moved down onto the free-text row: its
+    /// hint ALSO says `enter to confirm`, and a digit there is typed as text.
+    const SINGLE_REAL_FREE_TEXT_ROW: &[u8] = b"Ask\x1b[22m\x1b[38;2;153;153;153m \xc2\xb7 \x1b[39mToppings\r\x1b[2C\x1b[2BSMQ:\x1b[8Gpick\x1b[13Gtoppings\r\x1b[4C\x1b[1B\x1b[38;2;153;153;153m1.\x1b[8G\x1b[39m[\x1b[10G]\x1b[12GALPHA\r\x1b[11C\x1b[1B\x1b[38;2;153;153;153mAlpha topping\r\x1b[4C\x1b[1B2.\x1b[8G\x1b[39m[\x1b[10G]\x1b[12GBRAVO\r\x1b[11C\x1b[1B\x1b[38;2;153;153;153mBravo topping\r\x1b[4C\x1b[1B3.\x1b[8G\x1b[39m[\x1b[10G]\x1b[12GCHARLIE\r\x1b[11C\x1b[1B\x1b[38;2;153;153;153mCharlie topping\r\x1b[2C\x1b[1B\x1b[38;2;177;185;249m\xe2\x9d\xaf\x1b[5G\x1b[38;2;153;153;153m4. \x1b[39m[\x1b[10G]\x1b[12G\x1b[2mType something else\r\x1b[7C\x1b[1B\x1b[22m\x1b[1mSubmit\r\x1b[2C\x1b[2B\x1b[22m\x1b[38;2;153;153;153m\xe2\x86\x91/\xe2\x86\x93 to navigate \xc2\xb7 enter to confirm \xc2\xb7 ctrl+g to edit in VS Code \xc2\xb7 esc to cancel";
+
+    fn set_of(indexes: &[usize]) -> std::collections::BTreeSet<usize> {
+        indexes.iter().copied().collect()
+    }
+
+    /// One full repaint, as the TUI writes it: the erase, the screen, the
+    /// cursor parked.
+    fn render(body: &[u8]) -> Vec<u8> {
+        [
+            b"\x1b[2J\x1b[H".as_slice(),
+            body,
+            b"\x1b[39m\x1b[50;1H\x1b[41;3H",
+        ]
+        .concat()
+    }
+
+    /// The single-dialog reader on REAL repaint bytes: which row the cursor
+    /// is on and which boxes are ticked — and that the free-text row, whose
+    /// hint also reads `enter to confirm`, is never taken for `Submit`.
+    #[test]
+    fn single_render_state_reads_real_repaints() {
+        assert_eq!(
+            single_render_state(SINGLE_REAL_CLEAR, 3),
+            Some(SingleScreen {
+                on_options: true,
+                on_submit: false,
+                boxes: Some(set_of(&[])),
+            })
+        );
+        assert_eq!(
+            single_render_state(SINGLE_REAL_TICKED, 3),
+            Some(SingleScreen {
+                on_options: true,
+                on_submit: false,
+                boxes: Some(set_of(&[0, 2])),
+            })
+        );
+        assert_eq!(
+            single_render_state(SINGLE_REAL_ON_SUBMIT, 3),
+            Some(SingleScreen {
+                on_options: false,
+                on_submit: true,
+                boxes: Some(set_of(&[0, 2])),
+            })
+        );
+        assert_eq!(
+            single_render_state(SINGLE_REAL_FREE_TEXT_ROW, 3),
+            Some(SingleScreen {
+                on_options: false,
+                on_submit: false,
+                boxes: Some(set_of(&[])),
+            })
+        );
+        // Claude Code 2.1.340 capitalised the hint (`Space to toggle`).
+        let older = String::from_utf8_lossy(SINGLE_REAL_CLEAR)
+            .replace("space to toggle", "Space to toggle")
+            .replace("esc to cancel", "Esc to cancel");
+        assert!(single_render_state(older.as_bytes(), 3).is_some_and(|s| s.on_options));
+        // Sol v0.2.33 r1: a render that MISSED an option row is unreadable —
+        // not "that row is clear". Here row 3's box never made it in, and a
+        // question with four options is missing its fourth row.
+        let cut = String::from_utf8_lossy(SINGLE_REAL_TICKED)
+            .replace("3.\x1b[8G\x1b[38;2;78;186;101m[\u{2714}]", "3.\x1b[8G");
+        assert!(single_render_state(cut.as_bytes(), 3)
+            .is_some_and(|s| s.on_options && s.boxes.is_none()));
+        assert!(single_render_state(SINGLE_REAL_TICKED, 4).is_some_and(|s| s.boxes.is_none()));
+        // A row drawn twice is not one render of this dialog.
+        let twice = [SINGLE_REAL_TICKED, SINGLE_REAL_TICKED].concat();
+        assert!(single_render_state(&twice, 3).is_some_and(|s| s.boxes.is_none()));
+        // Sol v0.2.33 r3: an option's own text may QUOTE the hint. Within a
+        // render the dialog's bottom line is the last hint, whatever the
+        // text above it says — neither wording moves the reading.
+        for quoted in ["press space to toggle it", "then enter to confirm"] {
+            let spoof =
+                String::from_utf8_lossy(SINGLE_REAL_TICKED).replace("Charlie topping", quoted);
+            assert_eq!(
+                single_render_state(spoof.as_bytes(), 3),
+                Some(SingleScreen {
+                    on_options: true,
+                    on_submit: false,
+                    boxes: Some(set_of(&[0, 2])),
+                }),
+                "{quoted}"
+            );
+            let spoof =
+                String::from_utf8_lossy(SINGLE_REAL_ON_SUBMIT).replace("Charlie topping", quoted);
+            assert_eq!(
+                single_render_state(spoof.as_bytes(), 3),
+                Some(SingleScreen {
+                    on_options: false,
+                    on_submit: true,
+                    boxes: Some(set_of(&[0, 2])),
+                }),
+                "{quoted}"
+            );
+        }
+        // A MULTI-question dialog's multi-select tab (2.1.346) shows the
+        // same toggle hint after `←/→ to switch`: not this dialog. The same
+        // words in an option's text above the hint line change nothing.
+        let tabbed = String::from_utf8_lossy(SINGLE_REAL_CLEAR).replace(
+            "to navigate \u{b7} space to toggle",
+            "to navigate \u{b7} \u{2190}/\u{2192} to switch \u{b7} space to toggle",
+        );
+        assert_eq!(single_render_state(tabbed.as_bytes(), 3), None);
+        let quoted = String::from_utf8_lossy(SINGLE_REAL_CLEAR)
+            .replace("Charlie topping", "use \u{2190}/\u{2192} to switch tabs");
+        assert!(single_render_state(quoted.as_bytes(), 3).is_some_and(|s| s.on_options));
+        // No dialog in the render.
+        assert_eq!(single_render_state(b"\xe2\x9d\xaf working...", 3), None);
+    }
+
+    /// A CAPTURE is read through exactly one render — the last complete one
+    /// that shows the dialog — never a mix of two (Sol v0.2.33 r1–r3).
+    #[test]
+    fn single_screen_state_reads_only_the_last_complete_render() {
+        let ticked = Some(set_of(&[0, 2]));
+        // Bytes outside any complete render are not a reading at all.
+        assert_eq!(single_screen_state(SINGLE_REAL_TICKED, 3), None);
+        assert_eq!(
+            single_screen_state(&render(b"\xe2\x9d\xaf working..."), 3),
+            None
+        );
+        // A multi-question dialog's tab has another hint: not this dialog.
+        assert_eq!(
+            single_screen_state(&render(checkbox_frame("\u{2610} Size", &[]).as_bytes()), 3),
+            None
+        );
+        // Two repaints in one capture: the LAST one is the screen.
+        let two = [render(SINGLE_REAL_ON_SUBMIT), render(SINGLE_REAL_TICKED)].concat();
+        assert!(single_screen_state(&two, 3)
+            .is_some_and(|s| s.on_options && !s.on_submit && s.boxes == ticked));
+        let two = [render(SINGLE_REAL_TICKED), render(SINGLE_REAL_ON_SUBMIT)].concat();
+        assert!(single_screen_state(&two, 3)
+            .is_some_and(|s| s.on_submit && !s.on_options && s.boxes == ticked));
+        // Sol v0.2.33 r2: an older complete repaint (only option 1 ticked)
+        // and then the current one, whose row 3 did not make it in — the old
+        // row 3 must not complete the new render.
+        let old_frame = String::from_utf8_lossy(SINGLE_REAL_TICKED).replace(
+            "3.\x1b[8G\x1b[38;2;78;186;101m[\u{2714}]",
+            "3.\x1b[8G\x1b[39m[\x1b[10G]",
+        );
+        let old = render(old_frame.as_bytes());
+        assert!(single_screen_state(&old, 3).is_some_and(|s| s.boxes == Some(set_of(&[0]))));
+        let cut = String::from_utf8_lossy(SINGLE_REAL_TICKED)
+            .replace("3.\x1b[8G\x1b[38;2;78;186;101m[\u{2714}]", "3.\x1b[8G");
+        let stale = [old.clone(), render(cut.as_bytes())].concat();
+        assert!(single_screen_state(&stale, 3).is_some_and(|s| s.on_options && s.boxes.is_none()));
+        // … and the same old repaint followed by the complete current one
+        // reads the current one.
+        let fresh = [old.clone(), render(SINGLE_REAL_TICKED)].concat();
+        assert!(single_screen_state(&fresh, 3).is_some_and(|s| s.boxes == ticked));
+        // A newer render that has BEGUN (no closing marker yet) and already
+        // redraws the dialog: what the last complete render shows is old.
+        let begun = [old.as_slice(), ERASE_DISPLAY, SINGLE_REAL_TICKED].concat();
+        assert_eq!(single_screen_state(&begun, 3), None);
+        // A later small update that redraws a box (a key at the PC, or our
+        // own key's echo arriving late) makes the reading stale too …
+        let diff = "\x1b[H\r\x1b[7C\x1b[44B\x1b[38;2;78;186;101m[\u{2714}]"
+            .as_bytes()
+            .to_vec();
+        let changed = [render(SINGLE_REAL_TICKED), diff.clone()].concat();
+        assert!(single_screen_state(&changed, 3).is_some_and(|s| s.boxes.is_none()));
+        // … while the same diff BEFORE the repaint is simply superseded, and
+        // a later render that touches nothing of the dialog (a status line's
+        // clock) changes nothing.
+        let settled = [diff, render(SINGLE_REAL_TICKED)].concat();
+        assert!(single_screen_state(&settled, 3).is_some_and(|s| s.boxes == ticked));
+        let clock = [
+            render(SINGLE_REAL_TICKED),
+            b"\x1b[50;1H\x1b[2K 12s \xc2\xb7 esc".to_vec(),
+        ]
+        .concat();
+        assert!(single_screen_state(&clock, 3).is_some_and(|s| s.on_options && s.boxes == ticked));
+        // Sol v0.2.33 r3: hint words quoted in an option's text do not move
+        // any border — a capture of two such repaints still reads the last.
+        let spoof = String::from_utf8_lossy(SINGLE_REAL_TICKED)
+            .replace("Charlie topping", "press space to toggle it");
+        let spoofed = [render(spoof.as_bytes()), render(spoof.as_bytes())].concat();
+        assert!(single_screen_state(&spoofed, 3).is_some_and(|s| s.on_options && s.boxes == ticked));
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) enum SingleCursor {
+        Option1,
+        FreeText,
+        Submit,
+    }
+
+    /// A single multi-select dialog's repaint, built the way the real one is
+    /// drawn (see the `SINGLE_REAL_*` fixtures): three options, the
+    /// free-text row, `Submit`, the hint — one render, between the
+    /// synchronized-update markers.
+    pub(crate) fn single_frame(ticked: &[usize], cursor: SingleCursor) -> String {
+        const CURSOR: &str = "\x1b[2C\x1b[1B\x1b[38;2;177;185;249m\u{276f}";
+        let mut frame =
+            String::from("\x1b[2J\x1b[H\x1b[1mAsk\x1b[22m \u{b7} Size\r\x1b[2C\x1b[2BPick sizes\r");
+        for i in 0..3 {
+            let lead = if cursor == SingleCursor::Option1 && i == 0 {
+                format!("{CURSOR}\x1b[5G")
+            } else {
+                "\x1b[4C\x1b[1B".to_string()
+            };
+            let mark = if ticked.contains(&i) {
+                "\x1b[38;2;78;186;101m[\u{2714}]".to_string()
+            } else {
+                "\x1b[39m[\x1b[10G]".to_string()
+            };
+            frame.push_str(&format!(
+                "{lead}\x1b[38;2;153;153;153m{}.\x1b[8G{mark}\x1b[12GOpt{i}\r",
+                i + 1
+            ));
+        }
+        let lead = if cursor == SingleCursor::FreeText {
+            format!("{CURSOR}\x1b[5G")
+        } else {
+            "\x1b[4C\x1b[1B".to_string()
+        };
+        frame.push_str(&format!(
+            "{lead}4. \x1b[39m[\x1b[10G]\x1b[12GType something else\r"
+        ));
+        if cursor == SingleCursor::Submit {
+            frame.push_str(&format!("{CURSOR}\x1b[8G\x1b[1mSubmit\r"));
+        } else {
+            frame.push_str("\x1b[7C\x1b[1B\x1b[39m\x1b[1mSubmit\r");
+        }
+        let hint = match cursor {
+            SingleCursor::Option1 => "space to toggle",
+            SingleCursor::FreeText => "enter to confirm \u{b7} ctrl+g to edit in VS Code",
+            SingleCursor::Submit => "enter to confirm",
+        };
+        frame.push_str(&format!(
+            "\x1b[2C\x1b[2B\x1b[22m\u{2191}/\u{2193} to navigate \u{b7} {hint} \u{b7} esc to cancel\x1b[39m\x1b[50;1H\x1b[41;3H\n"
+        ));
+        frame
+    }
+
+    fn single_test_inject(indexes: &[usize], ok: impl Fn() -> bool) -> InjectOutcome {
+        inject_single_checked_timed(
+            "sess-x",
+            indexes,
+            3,
+            Duration::from_millis(400),
+            Duration::from_millis(120),
+            Duration::from_millis(120),
+            ok,
+        )
+        .expect("inject")
+    }
+
+    /// The whole pass: a clear dialog gets one digit per ticked box — each
+    /// read back off the screen — then `→`, and only once the cursor is seen
+    /// on `Submit` with exactly those boxes, Enter.
+    #[test]
+    fn a_single_multi_select_dialog_is_ticked_verified_and_submitted() {
+        let _guard = crate::state::test_env_lock();
+        let dir = std::env::temp_dir().join(format!("tinyctb-single-ok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let capture = dir.join("keys.bin");
+        let stub = staged_attach_stub(
+            &dir,
+            &[
+                (single_frame(&[], SingleCursor::Option1), 1),  // "1"
+                (single_frame(&[0], SingleCursor::Option1), 1), // "3"
+                (single_frame(&[0, 2], SingleCursor::Option1), 3), // →
+                (single_frame(&[0, 2], SingleCursor::Submit), 1), // Enter
+                ("\u{25cf} Answered Claude's questions".to_string(), 0),
+            ],
+            &capture,
+        );
+        std::env::set_var("TINYCTB_TEST_ATTACH", &stub);
+        let _ = take_enter_sent();
+        let outcome = single_test_inject(&[0, 2], || true);
+        std::env::remove_var("TINYCTB_TEST_ATTACH");
+        assert_eq!(outcome, InjectOutcome::Delivered);
+        assert!(take_enter_sent(), "the pass pressed the dialog's Enter");
+        assert_eq!(read_keys(&capture, 6), b"13\x1b[C\r".to_vec());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Nothing is typed into a dialog that is not a clear one with the
+    /// cursor on an option row: a box already ticked at the keyboard (a
+    /// toggle would flip it off), the cursor on the free-text row (a digit
+    /// would be typed as text), a multi-question dialog (not this question).
+    #[test]
+    fn a_single_dialog_that_is_not_clear_and_on_an_option_gets_no_key() {
+        let _guard = crate::state::test_env_lock();
+        for (name, frame) in [
+            ("ticked", single_frame(&[1], SingleCursor::Option1)),
+            ("freetext", single_frame(&[], SingleCursor::FreeText)),
+            ("submit", single_frame(&[], SingleCursor::Submit)),
+            ("tabbed", checkbox_frame("\u{2610} Size", &[])),
+        ] {
+            let dir = std::env::temp_dir()
+                .join(format!("tinyctb-single-no-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("dir");
+            let capture = dir.join("keys.bin");
+            let stub = live_attach_stub(&dir, &frame, &frame, &capture, 1);
+            std::env::set_var("TINYCTB_TEST_ATTACH", &stub);
+            let outcome = single_test_inject(&[0, 2], || true);
+            std::env::remove_var("TINYCTB_TEST_ATTACH");
+            assert_eq!(outcome, InjectOutcome::Unreachable, "{name}");
+            assert!(read_keys(&capture, 1).is_empty(), "{name}: nothing typed");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// Sol v0.2.33 r1: a dialog whose option rows cannot ALL be read (here a
+    /// four-option question of which only three rows ever show) is not
+    /// verifiably clear — nothing is typed, and the vote stays retryable.
+    #[test]
+    fn a_single_dialog_whose_rows_cannot_all_be_read_gets_no_key() {
+        let _guard = crate::state::test_env_lock();
+        let dir = std::env::temp_dir().join(format!("tinyctb-single-rows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let capture = dir.join("keys.bin");
+        let frame = single_frame(&[], SingleCursor::Option1);
+        let stub = live_attach_stub(&dir, &frame, &frame, &capture, 1);
+        std::env::set_var("TINYCTB_TEST_ATTACH", &stub);
+        let outcome = inject_single_checked_timed(
+            "sess-x",
+            &[0, 3],
+            4,
+            Duration::from_millis(400),
+            Duration::from_millis(60),
+            Duration::from_millis(60),
+            || true,
+        )
+        .expect("inject");
+        std::env::remove_var("TINYCTB_TEST_ATTACH");
+        assert_eq!(outcome, InjectOutcome::Unreachable);
+        assert!(read_keys(&capture, 1).is_empty(), "nothing typed");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The screen after a toggle is not the set typed so far (here: the
+    /// keyboard ticked another box meanwhile) — stop before the next toggle
+    /// and before any Submit: `PartlyTyped`.
+    #[test]
+    fn a_single_dialog_that_disagrees_after_a_toggle_stops() {
+        let _guard = crate::state::test_env_lock();
+        let dir = std::env::temp_dir().join(format!("tinyctb-single-dis-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let capture = dir.join("keys.bin");
+        let stub = staged_attach_stub(
+            &dir,
+            &[
+                (single_frame(&[], SingleCursor::Option1), 1),
+                (single_frame(&[0, 1], SingleCursor::Option1), 1),
+            ],
+            &capture,
+        );
+        std::env::set_var("TINYCTB_TEST_ATTACH", &stub);
+        let _ = take_enter_sent();
+        let outcome = single_test_inject(&[0, 2], || true);
+        std::env::remove_var("TINYCTB_TEST_ATTACH");
+        assert_eq!(outcome, InjectOutcome::PartlyTyped);
+        assert!(!take_enter_sent());
+        assert_eq!(
+            read_keys(&capture, 2),
+            b"1".to_vec(),
+            "only the first toggle"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Revoked between the toggles (the PC keyboard moved, or the question
+    /// was settled): the first toggle is in, nothing more is typed.
+    #[test]
+    fn a_single_dialog_stops_between_toggles_when_revoked() {
+        let _guard = crate::state::test_env_lock();
+        let dir = std::env::temp_dir().join(format!("tinyctb-single-rev-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let capture = dir.join("keys.bin");
+        let stub = staged_attach_stub(
+            &dir,
+            &[
+                (single_frame(&[], SingleCursor::Option1), 1),
+                (single_frame(&[0], SingleCursor::Option1), 1),
+            ],
+            &capture,
+        );
+        std::env::set_var("TINYCTB_TEST_ATTACH", &stub);
+        let calls = std::cell::Cell::new(0u32);
+        let outcome = single_test_inject(&[0, 2], || {
+            calls.set(calls.get() + 1);
+            // #1 dialog up, #2 right before the first toggle; #3, between the
+            // toggles, fails.
+            calls.get() <= 2
+        });
+        std::env::remove_var("TINYCTB_TEST_ATTACH");
+        assert_eq!(outcome, InjectOutcome::PartlyTyped);
+        assert_eq!(read_keys(&capture, 2), b"1".to_vec());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Every toggle went in, but after `→` the cursor is not seen on
+    /// `Submit`: Enter is withheld — `SubmitPending`, the ticks stay in.
+    #[test]
+    fn a_single_dialog_whose_cursor_is_not_on_submit_gets_no_enter() {
+        let _guard = crate::state::test_env_lock();
+        let dir = std::env::temp_dir().join(format!("tinyctb-single-pend-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let capture = dir.join("keys.bin");
+        let stub = staged_attach_stub(
+            &dir,
+            &[
+                (single_frame(&[], SingleCursor::Option1), 1),
+                (single_frame(&[0], SingleCursor::Option1), 3),
+                // The walk did not land: still on the option rows.
+                (single_frame(&[0], SingleCursor::Option1), 1),
+            ],
+            &capture,
+        );
+        std::env::set_var("TINYCTB_TEST_ATTACH", &stub);
+        let _ = take_enter_sent();
+        let outcome = single_test_inject(&[0], || true);
+        std::env::remove_var("TINYCTB_TEST_ATTACH");
+        assert_eq!(outcome, InjectOutcome::SubmitPending);
+        assert!(!take_enter_sent());
+        // A fifth byte — Enter — would complete the last stage's capture.
+        assert_eq!(read_keys(&capture, 5), b"1\x1b[C".to_vec());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Submit-only recovery: the dialog still shows exactly the boxes the
+    /// phone ticked, so the cursor is walked onto `Submit` and Enter pressed
+    /// — no digit is typed again.
+    #[test]
+    fn single_submit_only_submits_our_ticked_dialog_without_retyping() {
+        let _guard = crate::state::test_env_lock();
+        let _wait = crate::state::EnvVarGuard::set("TINYCTB_TEST_ATTACH_WAIT_MS", "400");
+        let dir = std::env::temp_dir().join(format!("tinyctb-single-sub-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let capture = dir.join("keys.bin");
+        let stub = staged_attach_stub(
+            &dir,
+            &[
+                (single_frame(&[0, 2], SingleCursor::Option1), 3),
+                (single_frame(&[0, 2], SingleCursor::Submit), 1),
+                ("\u{25cf} Answered Claude's questions".to_string(), 0),
+            ],
+            &capture,
+        );
+        std::env::set_var("TINYCTB_TEST_ATTACH", &stub);
+        let outcome = inject_single_submit_only("sess-x", &[2, 0], 3, || true).expect("submit");
+        std::env::remove_var("TINYCTB_TEST_ATTACH");
+        assert_eq!(outcome, InjectOutcome::Delivered);
+        assert_eq!(read_keys(&capture, 4), b"\x1b[C\r".to_vec());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The recovery presses nothing on a dialog that does not show exactly
+    /// the phone's boxes (changed at the keyboard, or another question), or
+    /// whose cursor sits on the free-text row.
+    #[test]
+    fn single_submit_only_is_withheld_for_a_dialog_that_is_not_ours() {
+        let _guard = crate::state::test_env_lock();
+        let _wait = crate::state::EnvVarGuard::set("TINYCTB_TEST_ATTACH_WAIT_MS", "400");
+        for (name, frame) in [
+            ("other", single_frame(&[0, 1], SingleCursor::Option1)),
+            ("clear", single_frame(&[], SingleCursor::Submit)),
+            ("freetext", single_frame(&[0, 2], SingleCursor::FreeText)),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "tinyctb-single-subno-{name}-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("dir");
+            let capture = dir.join("keys.bin");
+            let stub = live_attach_stub(&dir, &frame, &frame, &capture, 1);
+            std::env::set_var("TINYCTB_TEST_ATTACH", &stub);
+            let outcome = inject_single_submit_only("sess-x", &[0, 2], 3, || true).expect("submit");
+            std::env::remove_var("TINYCTB_TEST_ATTACH");
+            assert_eq!(outcome, InjectOutcome::Unreachable, "{name}");
+            assert!(read_keys(&capture, 1).is_empty(), "{name}: nothing typed");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    // ---- v0.2.33: the tab bar of Claude Code 2.1.346 ----------------------
+
+    fn bar(answered: usize, unanswered: usize, current: &str, index: usize) -> Option<TabBar> {
+        Some(TabBar {
+            answered,
+            unanswered,
+            current: Some(current.to_string()),
+            current_index: Some(index),
+        })
+    }
+
+    /// The 2.1.346 bar on REAL bytes (2026-12-13; three questions — a CJK
+    /// two-word header, `Toppings`, `Size` — walked with the arrow keys):
+    /// which tab is current (reverse video), which are answered (` ✔`), and
+    /// where `Submit` sits. Unstyled spaces arrive as cursor jumps, so tabs
+    /// are told apart by columns.
+    #[test]
+    fn ask_bar_state_reads_real_2_1_346_bars() {
+        let fresh = "\x1b[1mAsk\x1b[7G\x1b[7m \u{914d}\u{8272} \u{65b9}\u{6848} \x1b[20G\x1b[27m\x1b[22mToppings\x1b[31GSize\x1b[38GSubmit\r";
+        assert_eq!(
+            ask_bar_state(fresh.as_bytes()),
+            bar(0, 3, "\u{2610} \u{914d}\u{8272} \u{65b9}\u{6848}", 0)
+        );
+        // Tab 1 answered at the keyboard; tab 2 (multi-select) current, clear.
+        let second = "\x1b[1mAsk\x1b[8G\x1b[22m\u{914d}\u{8272}\x1b[13G\u{65b9}\u{6848}\x1b[18G\u{2714}\x1b[21G\x1b[1m\x1b[7m Toppings \x1b[33G\x1b[27m\x1b[22mSize\x1b[40GSubmit\r";
+        assert_eq!(
+            ask_bar_state(second.as_bytes()),
+            bar(1, 2, "\u{2610} Toppings", 1)
+        );
+        // … and after a box was ticked on it: the current tab reads answered.
+        let ticked = "\x1b[1mAsk\x1b[8G\x1b[22m\u{914d}\u{8272}\x1b[13G\u{65b9}\u{6848}\x1b[18G\u{2714}\x1b[21G\x1b[1m\x1b[7m Toppings \u{2714} \x1b[35G\x1b[27m\x1b[22mSize\x1b[42GSubmit\r";
+        assert_eq!(
+            ask_bar_state(ticked.as_bytes()),
+            bar(2, 1, "\u{2612} Toppings", 1)
+        );
+        let third = "\x1b[1mAsk\x1b[8G\x1b[22m\u{914d}\u{8272}\x1b[13G\u{65b9}\u{6848}\x1b[18G\u{2714}\x1b[22GToppings\x1b[31G\u{2714}\x1b[34G\x1b[1m\x1b[7m Size \x1b[42G\x1b[27m\x1b[22mSubmit\r";
+        assert_eq!(
+            ask_bar_state(third.as_bytes()),
+            bar(2, 1, "\u{2610} Size", 2)
+        );
+        // Back on the first tab, answered.
+        let first_done = "\x1b[1mAsk\x1b[7G\x1b[7m \u{914d}\u{8272} \u{65b9}\u{6848} \u{2714} \x1b[22G\x1b[27m\x1b[22mToppings\x1b[31G\u{2714}\x1b[35GSize\x1b[42GSubmit\r";
+        assert_eq!(
+            ask_bar_state(first_done.as_bytes()),
+            bar(2, 1, "\u{2612} \u{914d}\u{8272} \u{65b9}\u{6848}", 0)
+        );
+        // On Submit with one tab unanswered, then with all three answered.
+        let partial = "\x1b[1mAsk\x1b[8G\x1b[22m\u{914d}\u{8272}\x1b[13G\u{65b9}\u{6848}\x1b[18G\u{2714}\x1b[22GToppings\x1b[31G\u{2714}\x1b[35GSize\x1b[41G\x1b[1m\x1b[7m Submit \r";
+        assert_eq!(
+            ask_bar_state(partial.as_bytes()),
+            bar(2, 1, "\u{2714} Submit", 3)
+        );
+        let done = "\x1b[1mAsk\x1b[8G\x1b[22m\u{914d}\u{8272}\x1b[13G\u{65b9}\u{6848}\x1b[18G\u{2714}\x1b[22GToppings\x1b[31G\u{2714}\x1b[35GSize\x1b[40G\u{2714}\x1b[43G\x1b[1m\x1b[7m Submit \r";
+        assert_eq!(
+            ask_bar_state(done.as_bytes()),
+            bar(3, 0, "\u{2714} Submit", 3)
+        );
+        // The bar is read through `tab_bar_state` from the last complete
+        // render that carries one.
+        let capture = [
+            render(fresh.as_bytes()),
+            render(third.as_bytes()),
+            b"\x1b[50;1H 12s".to_vec(),
+        ]
+        .concat();
+        assert_eq!(tab_bar_state(&capture), bar(2, 1, "\u{2610} Size", 2));
+        // A SINGLE question's header line (`Ask · Toppings`) is no bar, nor
+        // is a line cut before its end.
+        assert_eq!(ask_bar_state(SINGLE_REAL_CLEAR), None);
+        assert_eq!(
+            ask_bar_state(b"\x1b[1mAsk\x1b[22m \xc2\xb7 Toppings\r"),
+            None
+        );
+        assert_eq!(ask_bar_state(&fresh.as_bytes()[..fresh.len() - 1]), None);
+        // No tab current, or two: not a bar we can use.
+        let none_current = fresh.replace("\x1b[7m", "");
+        assert_eq!(ask_bar_state(none_current.as_bytes()), None);
+    }
+
+    /// A 2.1.346 dialog of two questions (`Color`, `Size`) for the stubs:
+    /// one render — the bar with `current` in reverse video (2 = Submit) and
+    /// ` ✔` after each answered tab, then `body`.
+    fn ask_frame(answered: [bool; 2], current: usize, body: &str) -> String {
+        let mut frame = String::from("\x1b[2J\x1b[H\x1b[2C\x1b[1mAsk");
+        let mut col = 6;
+        let names = ["Color", "Size", "Submit"];
+        for (i, name) in names.iter().enumerate() {
+            let done = i < 2 && answered[i];
+            if i == current {
+                // Padded and reversed, one blank column before it.
+                col += 1;
+                let text = if done {
+                    format!(" {name} \u{2714} ")
+                } else {
+                    format!(" {name} ")
+                };
+                frame.push_str(&format!("\x1b[{col}G\x1b[1m\x1b[7m{text}\x1b[27m\x1b[22m"));
+                col += text.chars().count();
+            } else {
+                // Two blank columns before the name.
+                col += 2;
+                frame.push_str(&format!("\x1b[{col}G{name}"));
+                col += name.len();
+                if done {
+                    frame.push_str(&format!("\x1b[{}G\u{2714}", col + 1));
+                    col += 2;
+                }
+            }
+        }
+        frame.push_str("\r\x1b[2C\x1b[2B");
+        frame.push_str(body);
+        frame.push_str("\x1b[39m\x1b[50;1H\x1b[41;3H\n");
+        frame
+    }
+
+    const ASK_SELECT_BODY: &str = "Pick one\r\x1b[2C\x1b[1B\u{276f}\x1b[5G1.\x1b[8GRed\r\x1b[4C\x1b[1B2.\x1b[8GGreen\r\x1b[2C\x1b[2B\u{2191}/\u{2193} to navigate \u{b7} \u{2190}/\u{2192} to switch \u{b7} enter to select \u{b7} esc to cancel";
+    const ASK_SUBMIT_BODY: &str = "\u{276f}\x1b[5G1. Submit answers\r\x1b[4C\x1b[1B2. Cancel\r\x1b[2C\x1b[2B\u{2191}/\u{2193} to navigate \u{b7} \u{2190}/\u{2192} to switch \u{b7} enter to select \u{b7} esc to cancel";
+
+    /// A multi-select tab's body on the 2.1.346 dialog: three option rows,
+    /// the free-text row, `Next`, and the toggle hint.
+    fn ask_boxes_body(ticked: &[usize]) -> String {
+        let mut body = String::from("Pick some\r");
+        for i in 0..3 {
+            let mark = if ticked.contains(&i) {
+                "\x1b[38;2;78;186;101m[\u{2714}]".to_string()
+            } else {
+                "\x1b[39m[\x1b[10G]".to_string()
+            };
+            body.push_str(&format!(
+                "\x1b[4C\x1b[1B{}.\x1b[8G{mark}\x1b[12GOpt{i}\r",
+                i + 1
+            ));
+        }
+        body.push_str("\x1b[4C\x1b[1B4. \x1b[39m[\x1b[10G]\x1b[12GType something else\r\x1b[7C\x1b[1BNext\r\x1b[2C\x1b[2B\u{2191}/\u{2193} to navigate \u{b7} \u{2190}/\u{2192} to switch \u{b7} space to toggle \u{b7} esc to cancel");
+        body
+    }
+
+    /// The stub frames parse as the real bar does.
+    #[test]
+    fn ask_frame_stubs_read_like_the_real_bar() {
+        let f = ask_frame([false, false], 0, ASK_SELECT_BODY);
+        assert_eq!(tab_bar_state(f.as_bytes()), bar(0, 2, "\u{2610} Color", 0));
+        let f = ask_frame([true, false], 1, &ask_boxes_body(&[]));
+        assert_eq!(
+            tab_screen_state(f.as_bytes(), Some(3)),
+            (bar(1, 1, "\u{2610} Size", 1), Some(set_of(&[])))
+        );
+        let f = ask_frame([true, true], 1, &ask_boxes_body(&[0, 2]));
+        assert_eq!(
+            tab_screen_state(f.as_bytes(), Some(3)),
+            (bar(2, 0, "\u{2612} Size", 1), Some(set_of(&[0, 2])))
+        );
+        // A question of four options: the fourth row is not on this render.
+        assert_eq!(tab_screen_state(f.as_bytes(), Some(4)).1, None);
+        let f = ask_frame([true, true], 2, ASK_SUBMIT_BODY);
+        assert_eq!(tab_bar_state(f.as_bytes()), bar(2, 0, "\u{2714} Submit", 2));
+        // A render that has begun after it and redraws a box: unreadable.
+        let mut stale = ask_frame([true, false], 1, &ask_boxes_body(&[])).into_bytes();
+        stale.extend_from_slice("\x1b[H\r\x1b[7C\x1b[4B[\u{2714}]".as_bytes());
+        assert_eq!(tab_screen_state(&stale, Some(3)), (None, None));
+    }
+
+    /// 2.1.346: a single-select tab — navigated to (`←`×2, `→`), seen
+    /// current and unanswered on the new bar, and given its digit only.
+    #[test]
+    fn a_2_1_346_tab_is_navigated_to_and_gets_only_the_digit() {
+        let _guard = crate::state::test_env_lock();
+        let dir = std::env::temp_dir().join(format!("tinyctb-ask-tab-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let capture = dir.join("keys.bin");
+        // The stub's bar does not move: Color stays unanswered afterwards,
+        // so nothing is submitted.
+        let frame = ask_frame([false, false], 1, ASK_SELECT_BODY);
+        let stub = live_attach_stub(&dir, &frame, &frame, &capture, 10);
+        std::env::set_var("TINYCTB_TEST_ATTACH", &stub);
+        let outcome = inject_option_timed_multi(
+            "sess-x",
+            1,
+            true,
+            Duration::from_millis(400),
+            Duration::from_millis(120),
+            Duration::from_millis(120),
+            Some(MultiTab { seq: 1, total: 2 }),
+            || true,
+        )
+        .expect("inject");
+        std::env::remove_var("TINYCTB_TEST_ATTACH");
+        assert_eq!(outcome, InjectOutcome::Delivered);
+        assert_eq!(read_keys(&capture, 10), b"\x1b[D\x1b[D\x1b[C2".to_vec());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 2.1.346: a tab already answered at the keyboard (` ✔` after its name)
+    /// gets no digit.
+    #[test]
+    fn a_2_1_346_tab_answered_at_the_keyboard_gets_no_digit() {
+        let _guard = crate::state::test_env_lock();
+        let dir = std::env::temp_dir().join(format!("tinyctb-ask-done-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let capture = dir.join("keys.bin");
+        let frame = ask_frame([false, true], 1, ASK_SELECT_BODY);
+        let stub = live_attach_stub(&dir, &frame, &frame, &capture, 10);
+        std::env::set_var("TINYCTB_TEST_ATTACH", &stub);
+        let outcome = inject_option_timed_multi(
+            "sess-x",
+            1,
+            true,
+            Duration::from_millis(400),
+            Duration::from_millis(120),
+            Duration::from_millis(120),
+            Some(MultiTab { seq: 1, total: 2 }),
+            || true,
+        )
+        .expect("inject");
+        std::env::remove_var("TINYCTB_TEST_ATTACH");
+        assert_eq!(outcome, InjectOutcome::Unreachable);
+        let keys = read_keys(&capture, 10);
+        assert!(
+            keys.is_empty() || keys == b"\x1b[D\x1b[D\x1b[C".to_vec(),
+            "navigation only, no digit: {keys:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 2.1.346: a multi-select tab (the LAST unanswered one) takes one
+    /// verified toggle per ticked box; the bar then reads all answered, so
+    /// the batch is walked onto Submit — seen current there — and submitted.
+    #[test]
+    fn a_2_1_346_multi_select_tab_is_ticked_and_the_batch_submitted() {
+        let _guard = crate::state::test_env_lock();
+        let dir = std::env::temp_dir().join(format!("tinyctb-ask-multi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let capture = dir.join("keys.bin");
+        let stub = staged_attach_stub(
+            &dir,
+            &[
+                // ←←→ (9 bytes) + "1"
+                (ask_frame([true, false], 1, &ask_boxes_body(&[])), 10),
+                (ask_frame([true, true], 1, &ask_boxes_body(&[0])), 1), // "3"
+                // →→ onto Submit (it clamps there)
+                (ask_frame([true, true], 1, &ask_boxes_body(&[0, 2])), 6),
+                (ask_frame([true, true], 2, ASK_SUBMIT_BODY), 1), // Enter
+                ("\u{25cf} Answered".to_string(), 0),
+            ],
+            &capture,
+        );
+        std::env::set_var("TINYCTB_TEST_ATTACH", &stub);
+        let _ = take_enter_sent();
+        let outcome = inject_tab_digits(
+            "sess-x",
+            &[0, 2],
+            Some(3),
+            true,
+            Duration::from_millis(400),
+            Duration::from_millis(120),
+            Duration::from_millis(120),
+            Some(MultiTab { seq: 1, total: 2 }),
+            || true,
+        )
+        .expect("inject");
+        std::env::remove_var("TINYCTB_TEST_ATTACH");
+        assert_eq!(outcome, InjectOutcome::Delivered);
+        assert!(take_enter_sent(), "the batch's Enter was pressed");
+        assert_eq!(
+            read_keys(&capture, 18),
+            b"\x1b[D\x1b[D\x1b[C13\x1b[C\x1b[C\r".to_vec()
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 2.1.346: submit-only recovery — every tab answered, so the batch is
+    /// walked onto Submit and Enter pressed; nothing else is typed. A bar of
+    /// another size is not ours.
+    #[test]
+    fn a_2_1_346_fully_answered_dialog_is_submitted_by_the_recovery() {
+        let _guard = crate::state::test_env_lock();
+        let _wait = crate::state::EnvVarGuard::set("TINYCTB_TEST_ATTACH_WAIT_MS", "400");
+        let dir = std::env::temp_dir().join(format!("tinyctb-ask-sub-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let capture = dir.join("keys.bin");
+        let frame = ask_frame([true, true], 2, ASK_SUBMIT_BODY);
+        let stub = live_attach_stub(&dir, &frame, &frame, &capture, 7);
+        std::env::set_var("TINYCTB_TEST_ATTACH", &stub);
+        let outcome = inject_submit_only("sess-x", 2, || true).expect("submit-only");
+        std::env::remove_var("TINYCTB_TEST_ATTACH");
+        assert_eq!(outcome, InjectOutcome::Delivered);
+        assert_eq!(read_keys(&capture, 7), b"\x1b[C\x1b[C\r".to_vec());
+        std::fs::remove_dir_all(&dir).ok();
+
+        let dir = std::env::temp_dir().join(format!("tinyctb-ask-sub3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let capture = dir.join("keys.bin");
+        let stub = live_attach_stub(&dir, &frame, &frame, &capture, 1);
+        std::env::set_var("TINYCTB_TEST_ATTACH", &stub);
+        let outcome = inject_submit_only("sess-x", 3, || true).expect("submit-only");
+        std::env::remove_var("TINYCTB_TEST_ATTACH");
+        assert_eq!(outcome, InjectOutcome::Unreachable);
+        assert!(
+            read_keys(&capture, 1).is_empty(),
+            "a two-tab bar is not our three-tab batch"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 2.1.346 lower-cased the select hint (`enter to select`): a single
+    /// question's dialog is still found, and gets its number and Enter.
+    #[test]
+    fn a_2_1_346_single_select_dialog_is_found_by_its_lower_case_hint() {
+        let _guard = crate::state::test_env_lock();
+        let dir = std::env::temp_dir().join(format!("tinyctb-ask-lc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let capture = dir.join("keys.bin");
+        let frame = "\x1b[2J\x1b[H\x1b[1mAsk\x1b[22m \u{b7} Size\r 1. Small\r 2. Large\r \u{2191}/\u{2193} to navigate \u{b7} enter to select \u{b7} esc to cancel\x1b[50;1H";
+        let stub = live_attach_stub(&dir, frame, "working", &capture, 2);
+        std::env::set_var("TINYCTB_TEST_ATTACH", &stub);
+        let outcome = inject_option_timed(
+            "sess-x",
+            1,
+            true,
+            Duration::from_millis(400),
+            Duration::from_millis(120),
+            Duration::from_millis(120),
+            || true,
+        )
+        .expect("inject");
+        std::env::remove_var("TINYCTB_TEST_ATTACH");
+        assert_eq!(outcome, InjectOutcome::Delivered);
+        assert_eq!(read_keys(&capture, 2), b"2\r".to_vec());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    /// Sol v0.2.33 r4: the 2.1.346 bar is read by columns and by the ` ✔`
+    /// after an answered tab — so only headers that can be measured, and
+    /// that hold no `✔` of their own, are offered to the phone; and a bar
+    /// with a character of uncertain width is not read at all.
+    #[test]
+    fn only_measurable_headers_are_read_off_the_2_1_346_bar() {
+        for plain in [
+            "Color",
+            "Auth method",
+            "配色 方案",
+            "Sol 三轮未过",
+            "2.1.346 兼容",
+            "Café",
+            "A→B",
+            "（测试）",
+        ] {
+            assert!(bar_header_is_plain(plain), "{plain}");
+        }
+        for odd in [
+            "验收 \u{2714}", // would read as answered
+            "\u{2714}",
+            "Cafe\u{301}",    // a combining accent: zero columns
+            "Ship \u{1f680}", // emoji
+            "A  B",           // two spaces: would read as two tabs
+            "",
+            "   ",
+        ] {
+            assert!(!bar_header_is_plain(odd), "{odd:?}");
+        }
+        // A bar that carries such a character is not read (fail closed):
+        // here the second tab is `Cafe` + combining acute, then `Size`.
+        let odd = "\x1b[1mAsk\x1b[7G\x1b[7m Color \x1b[16G\x1b[27m\x1b[22mCafe\u{301}\x1b[22GSize\x1b[28GSubmit\r";
+        assert_eq!(ask_bar_state(odd.as_bytes()), None);
+        // The same bar with the precomposed letter reads as three tabs.
+        let fine = odd.replace("Cafe\u{301}", "Caf\u{e9}");
+        assert_eq!(
+            ask_bar_state(fine.as_bytes()),
+            bar(0, 3, "\u{2610} Color", 0)
+        );
+    }
+    /// Sol v0.2.33 r5: the conversation reprinted ABOVE the dialog is not
+    /// the dialog. A task list quoted there has the shape of checkbox rows
+    /// and must not be counted with the dialog's own; a `☐` and a `Submit`
+    /// there must not pass for the older tab bar while a dialog drawn the
+    /// newer way is on screen — even when its repaint is not whole yet.
+    #[test]
+    fn the_conversation_above_the_dialog_is_not_read_as_the_dialog() {
+        // `1. [ ] todo` / `2. [x]`: unstyled spaces arrive as cursor jumps.
+        let quoted = "\x1b[2J\x1b[H\r\x1b[1B1.\x1b[5G[\x1b[7G]\x1b[9Gtodo\r\x1b[1B2.\x1b[5G[\u{2714}]\x1b[9Gdone\r\x1b[1B\u{2190} \u{2610} old \u{2612} bar \u{2714} Submit\r\x1b[2C\x1b[1B";
+        // A single multi-select dialog under it.
+        let single = [
+            quoted.as_bytes(),
+            b"\x1b[1m",
+            SINGLE_REAL_TICKED,
+            b"\x1b[39m\x1b[50;1H\x1b[41;3H",
+        ]
+        .concat();
+        assert_eq!(
+            single_screen_state(&single, 3),
+            Some(SingleScreen {
+                on_options: true,
+                on_submit: false,
+                boxes: Some(set_of(&[0, 2])),
+            })
+        );
+        // A multi-question dialog's multi-select tab under it: the bar is the
+        // newer one, and only the dialog's own three rows are counted.
+        let tabbed =
+            ask_frame([true, false], 1, &ask_boxes_body(&[1])).replacen("\x1b[2J\x1b[H", quoted, 1);
+        assert_eq!(
+            tab_screen_state(tabbed.as_bytes(), Some(3)),
+            (bar(1, 1, "\u{2610} Size", 1), Some(set_of(&[1])))
+        );
+        assert_eq!(
+            tab_bar_state(tabbed.as_bytes()),
+            bar(1, 1, "\u{2610} Size", 1)
+        );
+        // The same screen with its repaint cut short (no cursor park yet):
+        // unreadable — not the `☐ old ☒ bar … Submit` quoted above.
+        let cut = &tabbed.as_bytes()[..tabbed.len() - "\x1b[39m\x1b[50;1H\x1b[41;3H\n".len()];
+        assert_eq!(tab_bar_state(cut), None);
+        assert_eq!(tab_screen_state(cut, Some(3)), (None, None));
+        // Without a dialog drawn the newer way, the quoted bar is still what
+        // the older parser reads (its own rules are unchanged).
+        assert!(tab_bar_state(quoted.as_bytes()).is_some());
     }
 }

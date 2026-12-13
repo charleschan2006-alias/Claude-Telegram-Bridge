@@ -2786,7 +2786,12 @@ fn inject_native_attach_answer(
                 false,
             ));
         };
-        if !crate::state::set_checked_options(conn, question_id, &checked)? {
+        // A fork's single multi-select question (a one-tab batch, v0.2.33)
+        // whose ticks are already in the dialog goes on to `submit_checked`,
+        // which only re-tries the Submit — the reply's own letters are not
+        // typed over what is there.
+        let single = prompt.batch.is_some_and(|b| b.total == 1);
+        if !crate::state::set_checked_options(conn, question_id, &checked)? && !single {
             return Ok((
                 "这题已经送进对话框了，等它提交后记录。".to_string(),
                 ApprovalAnswer::Delivered,
@@ -3985,6 +3990,14 @@ fn record_poll_vote(
                 crate::state::QuestionStatus::Delivered
             )
         {
+            // A single question (a one-tab batch) has no other tabs and no
+            // 「提交已答的」: voting again re-tries its Submit (v0.2.33).
+            if prompt.batch.is_some_and(|b| b.total == 1) {
+                return Ok(
+                    "这题的勾选已经送进电脑上的对话框，撤回投票改不了它；如果对话框还没提交，再投一次票可以重试提交。"
+                        .to_string(),
+                );
+            }
             return Ok(
                 "这题的勾选已经送进电脑上的对话框，撤回投票改不了它；其余题照常作答，或点「提交已答的」。"
                     .to_string(),
@@ -4359,6 +4372,23 @@ fn submit_checked(conn: &Connection, question_id: &str, now: u64) -> Result<(Str
     match crate::state::pending_question_status(conn, question_id, now)? {
         crate::state::QuestionStatus::Open => {}
         crate::state::QuestionStatus::Delivered => {
+            // A fork's single multi-select question (a one-tab batch,
+            // v0.2.33) has no「提交已答的」button to fall back on: when its
+            // ticks went in but the Submit could not be confirmed, voting or
+            // replying again re-tries the Submit alone. Nothing is retyped —
+            // the dialog must still show exactly the boxes that went in
+            // (`checked`), and those are what is submitted.
+            if batch.total == 1 {
+                return retry_single_fork_submit(
+                    conn,
+                    question_id,
+                    &prompt.thread_id,
+                    &checked,
+                    prompt.options.len(),
+                    &labels,
+                    now,
+                );
+            }
             return Ok(("这题已经送进对话框了，等它提交后记录。".to_string(), false));
         }
         crate::state::QuestionStatus::Answered => {
@@ -4420,8 +4450,24 @@ fn submit_checked(conn: &Connection, question_id: &str, now: u64) -> Result<(Str
     let total = batch.total;
     let _ = crate::fork_dialog::take_enter_sent();
     crate::state::set_batch_phone_typing(conn, question_id, stamp)?;
-    let outcome =
-        crate::fork_dialog::inject_checked_tab(&prompt.thread_id, &checked, tab, still_ours);
+    // A single question's dialog (a one-tab batch, v0.2.33) has no tab bar
+    // to navigate or verify by: it has its own injector.
+    let outcome = if total == 1 {
+        crate::fork_dialog::inject_single_checked(
+            &prompt.thread_id,
+            &checked,
+            prompt.options.len(),
+            still_ours,
+        )
+    } else {
+        crate::fork_dialog::inject_checked_tab(
+            &prompt.thread_id,
+            &checked,
+            prompt.options.len(),
+            tab,
+            still_ours,
+        )
+    };
     let entered = crate::fork_dialog::take_enter_sent();
     crate::state::clear_batch_phone_typing(conn, question_id, stamp)?;
     // An ACTIVE last look (Sol r8), as in `pc_fenced` — not once the batch's
@@ -4452,32 +4498,46 @@ fn submit_checked(conn: &Connection, question_id: &str, now: u64) -> Result<(Str
                     crate::state::mark_batch_submitted(conn, &b.batch_id, &b.thread_id, now)?;
                 }
             }
-            (
-                    format!(
-                        "已把「{labels}」送进第 {seq}/{total} 问；全部答完会自动提交，或点「提交已答的」。"
-                    ),
-                    false,
+            // A single question (a one-tab batch, v0.2.33) is submitted by
+            // the same pass: there is no other tab and no「提交已答的」.
+            let toast = if total > 1 {
+                format!(
+                    "已把「{labels}」送进第 {seq}/{total} 问；全部答完会自动提交，或点「提交已答的」。"
                 )
+            } else if entered {
+                format!("已把「{labels}」送到电脑上的对话框并提交，由它确认后记录。")
+            } else {
+                format!(
+                    "已把「{labels}」勾进电脑上的对话框，但还没提交——再投一次票（或再回复一次）可重试提交，也可以到电脑上先核对勾选，再把光标移到 Submit 后按回车。"
+                )
+            };
+            (toast, false)
         }
         Ok(crate::fork_dialog::InjectOutcome::SubmitPending) => {
             crate::state::finish_checked_tab(conn, question_id, stamp)?;
-            (
-                    format!(
-                        "已把「{labels}」送进第 {seq}/{total} 问，但对话框还没确认提交——点「提交已答的」可再试。"
-                    ),
-                    false,
+            let toast = if total > 1 {
+                format!(
+                    "已把「{labels}」送进第 {seq}/{total} 问，但对话框还没确认提交——点「提交已答的」可再试。"
                 )
+            } else {
+                format!(
+                    "已把「{labels}」勾进电脑上的对话框，但提交前没能再次确认对话框的状态，没有按回车——再投一次票（或再回复一次）可重试提交，也可以到电脑上先核对勾选，再把光标移到 Submit 后按回车。"
+                )
+            };
+            (toast, false)
         }
         // Only SOME toggles went in: the claim already handed the batch
         // to the PC — it stays that way (no phone submit, no reminder).
         Ok(crate::fork_dialog::InjectOutcome::PartlyTyped) => {
             crate::state::mark_question_tapped(conn, question_id, now)?;
-            (
-                    format!(
-                        "第 {seq}/{total} 问可能只勾上了部分选项——请到电脑上核对这题并提交整组（这组手机上不再提交）。"
-                    ),
-                    false,
+            let toast = if total > 1 {
+                format!(
+                    "第 {seq}/{total} 问可能只勾上了部分选项——请到电脑上核对这题并提交整组（这组手机上不再提交）。"
                 )
+            } else {
+                "这题可能只勾上了部分选项——请到电脑上核对并提交（这题手机上不再提交）。".to_string()
+            };
+            (toast, false)
         }
         // No key went out: give the claim back.
         Ok(crate::fork_dialog::InjectOutcome::Unreachable) | Err(_) => {
@@ -4487,6 +4547,66 @@ fn submit_checked(conn: &Connection, question_id: &str, now: u64) -> Result<(Str
                 true,
             )
         }
+    })
+}
+
+/// A background fork's single multi-select question (a one-tab batch,
+/// v0.2.33) whose ticks are in its dialog but whose Submit was never
+/// confirmed: re-try the Submit ALONE
+/// (`fork_dialog::inject_single_submit_only` — the dialog must still show
+/// exactly the boxes that went in; nothing is retyped), under the same
+/// 电脑优先 fence as any fork batch injection. `checked` / `labels` are the
+/// ticked set that went in. Returns the toast and whether another try makes
+/// sense.
+fn retry_single_fork_submit(
+    conn: &Connection,
+    question_id: &str,
+    thread_id: &str,
+    checked: &[usize],
+    options: usize,
+    labels: &str,
+    now: u64,
+) -> Result<(String, bool)> {
+    // Ours as long as the row is still this fork's live question —
+    // delivered or open, but not answered / expired / gone.
+    let clock = live_clock(now);
+    let still_ours = || {
+        matches!(
+            crate::state::pending_question_status(conn, question_id, clock()),
+            Ok(crate::state::QuestionStatus::Open) | Ok(crate::state::QuestionStatus::Delivered)
+        )
+    };
+    let (result, pc_won) = pc_fenced(conn, question_id, thread_id, now, |clear| {
+        crate::fork_dialog::inject_single_submit_only(thread_id, checked, options, || {
+            still_ours() && clear()
+        })
+    })?;
+    let Some(result) = result.filter(|_| !pc_won) else {
+        return Ok((PC_WON.to_string(), false));
+    };
+    Ok(match result {
+        Ok(crate::fork_dialog::InjectOutcome::Delivered) => (
+            format!("已提交先前勾进对话框的「{labels}」，由它确认后记录。"),
+            false,
+        ),
+        // The recovery got as far as walking to Submit, but the last look
+        // before Enter did not vouch for the dialog (unreadable, boxes
+        // changed, cursor not on Submit, revoked, or the write failed) — so
+        // only what is certain is said (Sol v0.2.33 r2): no Enter went out.
+        Ok(crate::fork_dialog::InjectOutcome::SubmitPending)
+        | Ok(crate::fork_dialog::InjectOutcome::PartlyTyped) => (
+            format!(
+                "这次没能提交「{labels}」：按回车前没能确认对话框的状态（勾选是否仍是先前那组、光标是否在 Submit），没有按回车。可再试一次，或到电脑上先核对勾选，再把光标移到 Submit 后按回车。"
+            ),
+            true,
+        ),
+        // Nothing could be vouched for — not even that the first vote's
+        // boxes still stand — so no key was pressed at all.
+        Ok(crate::fork_dialog::InjectOutcome::Unreachable) | Err(_) => (
+            "这次没能确认电脑上的对话框还是先前那组勾选（没连上、读不清，或勾选已被改动），没有按任何键。可再试一次，或到电脑上先核对勾选，再把光标移到 Submit 后按回车。"
+                .to_string(),
+            true,
+        ),
     })
 }
 
@@ -10386,6 +10506,185 @@ mod tests {
 
     fn take_xtest_steps() -> Vec<String> {
         crate::fork_dialog::XTEST_STEPS.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
+
+    /// A background fork's single multi-select question, as the gate
+    /// releases it since v0.2.33: a one-tab batch, native, no window.
+    fn seed_fork_single_multi(conn: &Connection, id: &str) {
+        let options = ["奶酪".to_string(), "火腿".to_string(), "橄榄".to_string()];
+        crate::state::create_pending_question(
+            conn,
+            id,
+            "sess-fork",
+            "配料？",
+            &options,
+            true,
+            1000,
+            9_000_000,
+        )
+        .expect("create");
+        crate::state::set_question_batch(conn, id, &format!("toolu-{id}"), 0, 1).expect("batch");
+        crate::state::mark_question_native_attach(conn, id).expect("native");
+    }
+
+    /// v0.2.33: a vote on a background fork's single multi-select question
+    /// ticks the boxes in its (tab-less) dialog, walks onto Submit and
+    /// submits — the batch is then the phone's submitted one.
+    #[test]
+    fn a_vote_on_a_fork_single_multi_select_ticks_and_submits_it() {
+        use crate::fork_dialog::tests::{
+            read_keys, single_frame, staged_attach_stub, SingleCursor,
+        };
+        let _guard = crate::state::test_env_lock();
+        let _untouched = crate::state::EnvVarGuard::set("TINYCTB_TEST_INPUT_SINCE", "untouched");
+        let _watch = crate::state::EnvVarGuard::set("TINYCTB_TEST_KEYWATCH", "clean");
+        let _wait = crate::state::EnvVarGuard::set("TINYCTB_TEST_ATTACH_WAIT_MS", "400");
+        let conn = crate::state::create_state_db_in_memory().expect("db");
+        seed_fork_single_multi(&conn, "qfm");
+        let dir = std::env::temp_dir().join(format!("tinyctb-tg-fsm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let capture = dir.join("keys.bin");
+        let stub = staged_attach_stub(
+            &dir,
+            &[
+                (single_frame(&[], SingleCursor::Option1), 1),
+                (single_frame(&[0], SingleCursor::Option1), 1),
+                (single_frame(&[0, 2], SingleCursor::Option1), 3),
+                (single_frame(&[0, 2], SingleCursor::Submit), 1),
+                ("\u{25cf} Answered".to_string(), 0),
+            ],
+            &capture,
+        );
+        let _attach = crate::state::EnvVarGuard::set("TINYCTB_TEST_ATTACH", &stub);
+        let notice = record_poll_vote(&conn, "qfm", &[2, 0], 2000).expect("vote");
+        assert_eq!(
+            notice,
+            "已把「奶酪, 橄榄」送到电脑上的对话框并提交，由它确认后记录。"
+        );
+        assert_eq!(read_keys(&capture, 6), b"13\x1b[C\r".to_vec());
+        assert_eq!(
+            crate::state::pending_question_status(&conn, "qfm", 2500).expect("status"),
+            crate::state::QuestionStatus::Delivered
+        );
+        assert!(crate::state::batch_submitted(&conn, "qfm").expect("submitted"));
+        assert!(!crate::state::batch_pc_won(&conn, "qfm").expect("not the PC's"));
+        // Submitted: a later vote types nothing more.
+        let again = record_poll_vote(&conn, "qfm", &[1], 2600).expect("again");
+        assert_eq!(again, BATCH_HANDED_OFF);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// v0.2.33: the ticks went in but the Submit could not be confirmed —
+    /// the question has no「提交已答的」button, so the toast says to vote
+    /// again, and that second vote (or a reply) presses Submit ALONE on the
+    /// dialog still showing the first vote's boxes. Nothing is retyped.
+    #[test]
+    fn a_fork_single_multi_select_left_unsubmitted_is_submitted_by_a_second_vote() {
+        use crate::fork_dialog::tests::{
+            read_keys, single_frame, staged_attach_stub, SingleCursor,
+        };
+        let _guard = crate::state::test_env_lock();
+        let _untouched = crate::state::EnvVarGuard::set("TINYCTB_TEST_INPUT_SINCE", "untouched");
+        let _watch = crate::state::EnvVarGuard::set("TINYCTB_TEST_KEYWATCH", "clean");
+        let _wait = crate::state::EnvVarGuard::set("TINYCTB_TEST_ATTACH_WAIT_MS", "400");
+        let conn = crate::state::create_state_db_in_memory().expect("db");
+        seed_fork_single_multi(&conn, "qfp");
+        let dir = std::env::temp_dir().join(format!("tinyctb-tg-fsp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let capture = dir.join("keys.bin");
+        // The walk to Submit does not land: the cursor stays on the options.
+        let stub = staged_attach_stub(
+            &dir,
+            &[
+                (single_frame(&[], SingleCursor::Option1), 1),
+                (single_frame(&[1], SingleCursor::Option1), 3),
+                (single_frame(&[1], SingleCursor::Option1), 1),
+            ],
+            &capture,
+        );
+        {
+            let _attach = crate::state::EnvVarGuard::set("TINYCTB_TEST_ATTACH", &stub);
+            let notice = record_poll_vote(&conn, "qfp", &[1], 2000).expect("vote");
+            assert!(
+                notice.starts_with("已把「火腿」勾进电脑上的对话框"),
+                "{notice}"
+            );
+            assert!(notice.contains("再投一次票"), "{notice}");
+            assert_eq!(read_keys(&capture, 5), b"2\x1b[C".to_vec(), "no Enter");
+        }
+        assert_eq!(
+            crate::state::pending_question_status(&conn, "qfp", 2100).expect("status"),
+            crate::state::QuestionStatus::Delivered
+        );
+        assert!(!crate::state::batch_submitted(&conn, "qfp").expect("not submitted"));
+        // Retracting says what a new vote will do.
+        let retract = record_poll_vote(&conn, "qfp", &[], 2200).expect("retract");
+        assert!(retract.contains("再投一次票可以重试提交"), "{retract}");
+
+        // Sol v0.2.33 r1: a retry that finds OTHER boxes ticked (changed at
+        // the keyboard) presses nothing and says it could not vouch for the
+        // dialog — it must not claim the first vote still stands.
+        let dir3 = std::env::temp_dir().join(format!("tinyctb-tg-fsp3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir3).expect("dir");
+        let capture3 = dir3.join("keys.bin");
+        let stub3 = staged_attach_stub(
+            &dir3,
+            &[(single_frame(&[0, 1], SingleCursor::Option1), 1)],
+            &capture3,
+        );
+        {
+            let _attach = crate::state::EnvVarGuard::set("TINYCTB_TEST_ATTACH", &stub3);
+            let notice = record_poll_vote(&conn, "qfp", &[1], 2500).expect("retry, changed");
+            assert!(notice.contains("没有按任何键"), "{notice}");
+            assert!(notice.contains("先核对勾选"), "{notice}");
+            assert!(read_keys(&capture3, 1).is_empty(), "nothing typed");
+        }
+        assert!(!crate::state::batch_submitted(&conn, "qfp").expect("still not submitted"));
+        std::fs::remove_dir_all(&dir3).ok();
+
+        // The second vote — even for other boxes — only presses Submit on
+        // the dialog that still shows the first vote's tick.
+        let dir2 = std::env::temp_dir().join(format!("tinyctb-tg-fsp2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir2).expect("dir");
+        let capture2 = dir2.join("keys.bin");
+        let stub2 = staged_attach_stub(
+            &dir2,
+            &[
+                (single_frame(&[1], SingleCursor::Option1), 3),
+                (single_frame(&[1], SingleCursor::Submit), 1),
+                ("\u{25cf} Answered".to_string(), 0),
+            ],
+            &capture2,
+        );
+        {
+            let _attach = crate::state::EnvVarGuard::set("TINYCTB_TEST_ATTACH", &stub2);
+            let notice = record_poll_vote(&conn, "qfp", &[0, 2], 3000).expect("second vote");
+            assert_eq!(notice, "已提交先前勾进对话框的「火腿」，由它确认后记录。");
+            assert_eq!(read_keys(&capture2, 4), b"\x1b[C\r".to_vec(), "no digit");
+        }
+        assert!(crate::state::batch_submitted(&conn, "qfp").expect("submitted"));
+        assert_eq!(
+            crate::state::checked_options(&conn, "qfp").expect("ticks"),
+            vec![1],
+            "the first vote's ticks stand"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&dir2).ok();
+    }
+
+    /// v0.2.33: 电脑优先 holds for a fork's single multi-select question as
+    /// for any batch — the PC keyboard touched since it was asked makes the
+    /// phone's vote void, and nothing is typed.
+    #[test]
+    fn a_fork_single_multi_select_yields_to_the_pc_keyboard() {
+        let _guard = crate::state::test_env_lock();
+        let _touched = crate::state::EnvVarGuard::set("TINYCTB_TEST_INPUT_SINCE", "touched");
+        let _attach = crate::state::EnvVarGuard::set("TINYCTB_TEST_ATTACH", "/nonexistent/attach");
+        let conn = crate::state::create_state_db_in_memory().expect("db");
+        seed_fork_single_multi(&conn, "qfw");
+        let notice = record_poll_vote(&conn, "qfw", &[0], 2000).expect("vote");
+        assert_eq!(notice, PC_WON);
+        assert!(crate::state::batch_pc_won(&conn, "qfw").expect("won"));
     }
 
     /// v0.2.20: an interactive batch tab is STAGED on tap — nothing is typed —
