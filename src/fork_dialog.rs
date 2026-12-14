@@ -1604,11 +1604,18 @@ pub(crate) fn tab_bar_state(frame: &[u8]) -> Option<TabBar> {
     ask_bar_state(repaint.frame)
 }
 
-/// Is the dialog on this capture drawn the newer way — its first line a
-/// bold `Ask`? Claude Code 2.1.340 and 2.1.346 draw it so (measured
-/// 2026-12-13); 2.1.335 and 2.1.330 still draw the `☐`/`☒` bar and no `Ask`.
+/// Is the dialog on this capture drawn the newer way? Claude Code 2.1.340
+/// and 2.1.346 open the dialog with a rule across the screen and, on the
+/// next line, two columns in, a bold `Ask` ([`ASK_HEADER`]; measured
+/// 2026-12-13, bare and terminal environments alike); 2.1.335 and 2.1.330
+/// draw the `☐`/`☒` bar and no `Ask`.
+///
+/// The WHOLE opening is asked for, not the bold `Ask` alone (v0.2.34): text
+/// in the conversation above an older dialog may be a bold `Ask…` too — a
+/// bold **AskUserQuestion**, say — and taking that for the newer drawing
+/// shut the older parser out, so a real `☐`/`☒` bar could not be read.
 fn ask_style(capture: &[u8]) -> bool {
-    rfind(capture, ASK_BAR).is_some()
+    rfind(capture, ASK_HEADER).is_some()
 }
 
 /// The part of a repaint that is the dialog itself: from its bold `Ask` on
@@ -1624,6 +1631,9 @@ fn dialog_part(repaint: &[u8]) -> &[u8] {
 /// 2.1.340 — the tab bar of a multi-question dialog (`Ask  Color  Size
 /// Submit`), or `Ask · <header>` for a single question.
 const ASK_BAR: &[u8] = b"\x1b[1mAsk";
+/// How the newer dialog opens: the end of the rule drawn across the screen
+/// (`─`), the move to the next line two columns in, then [`ASK_BAR`].
+const ASK_HEADER: &[u8] = "\u{2500}\r\x1b[2C\x1b[1B\x1b[1mAsk".as_bytes();
 const SGR_REVERSE: &[u8] = b"\x1b[7m";
 const SGR_REVERSE_OFF: &[u8] = b"\x1b[27m";
 /// After an answered tab's name on the 2.1.346 bar.
@@ -2607,10 +2617,9 @@ fn inject_single_checked_timed(
         return Ok(InjectOutcome::Unreachable);
     }
     with_attach_pty(session_id, |master| {
-        let (intro, present) =
-            wait_for_frame(master, connect_wait, Some(SINGLE_REPAINT_EVERY), |acc| {
-                single_screen_state(acc, options).is_some()
-            });
+        let (intro, present) = wait_for_frame(master, connect_wait, Some(REPAINT_EVERY), |acc| {
+            single_screen_state(acc, options).is_some()
+        });
         if !present {
             ilog(format!(
                 "inject-single {}: intro {}B no dialog -> Unreachable",
@@ -2779,7 +2788,7 @@ pub(crate) fn inject_single_submit_only(
         return Ok(InjectOutcome::Unreachable);
     }
     with_attach_pty(session_id, |master| {
-        let (intro, present) = wait_for_frame(master, connect, Some(SINGLE_REPAINT_EVERY), |acc| {
+        let (intro, present) = wait_for_frame(master, connect, Some(REPAINT_EVERY), |acc| {
             single_screen_state(acc, options).is_some()
         });
         if !present {
@@ -3433,19 +3442,25 @@ fn wait_for_chrome(master: RawFd, budget: Duration, also_submit_tab: bool) -> (V
     // A multi-select TAB of the 2.1.346 dialog shows `space to toggle` in
     // place of the select hint; like the Submit tab it counts only for the
     // paths that verify the tab bar before typing.
-    wait_for_frame(master, budget, None, |acc| {
+    //
+    // Those paths also keep asking for a fresh repaint while they wait
+    // (v0.2.34): a dialog still being painted piecemeal — a phone answer
+    // that comes early, attach still connecting — has its hint broken up by
+    // cursor moves, and without a full repaint the wait ran out on a dialog
+    // that was in plain sight. The single-question path keeps its one nudge.
+    let renudge = also_submit_tab.then_some(REPAINT_EVERY);
+    wait_for_frame(master, budget, renudge, |acc| {
         dialog_present(acc)
             || (also_submit_tab
                 && (submit_tab_present(acc) || rfind(acc, SINGLE_TOGGLE_HINT).is_some()))
     })
 }
 
-/// How often the wait for a single multi-select dialog asks for a fresh full
-/// repaint. A dialog painted piecemeal — while the model is still writing it,
+/// How often a wait for a dialog asks for a fresh full repaint. A dialog painted piecemeal — while the model is still writing it,
 /// or while attach is still connecting — has its hint line broken up by
 /// cursor moves (`spa·e to toggle`, measured 2026-12-13), and only a full
 /// repaint writes it whole.
-const SINGLE_REPAINT_EVERY: Duration = Duration::from_secs(1);
+const REPAINT_EVERY: Duration = Duration::from_secs(1);
 
 /// [`wait_for_chrome`] for any live-dialog signature `hit`. With `renudge`,
 /// a fresh full repaint is asked for at that interval for as long as the
@@ -4905,7 +4920,7 @@ pub(crate) mod tests {
     pub(crate) fn single_frame(ticked: &[usize], cursor: SingleCursor) -> String {
         const CURSOR: &str = "\x1b[2C\x1b[1B\x1b[38;2;177;185;249m\u{276f}";
         let mut frame =
-            String::from("\x1b[2J\x1b[H\x1b[1mAsk\x1b[22m \u{b7} Size\r\x1b[2C\x1b[2BPick sizes\r");
+            String::from("\x1b[2J\x1b[H\u{2500}\u{2500}\r\x1b[2C\x1b[1B\x1b[1mAsk\x1b[22m \u{b7} Size\r\x1b[2C\x1b[2BPick sizes\r");
         for i in 0..3 {
             let lead = if cursor == SingleCursor::Option1 && i == 0 {
                 format!("{CURSOR}\x1b[5G")
@@ -5246,14 +5261,12 @@ pub(crate) mod tests {
             ask_bar_state(done.as_bytes()),
             bar(3, 0, "\u{2714} Submit", 3)
         );
-        // The bar is read through `tab_bar_state` from the last complete
-        // render that carries one.
-        let capture = [
-            render(fresh.as_bytes()),
-            render(third.as_bytes()),
-            b"\x1b[50;1H 12s".to_vec(),
-        ]
-        .concat();
+        // The bar is read through `tab_bar_state` off the last complete
+        // repaint — the dialog opening the way it really does: a rule, then
+        // the bar on the next line, two columns in.
+        let opened =
+            |bar: &str| render(format!("\u{2500}\u{2500}\r\x1b[2C\x1b[1B{bar}").as_bytes());
+        let capture = [opened(fresh), opened(third), b"\x1b[50;1H 12s".to_vec()].concat();
         assert_eq!(tab_bar_state(&capture), bar(2, 1, "\u{2610} Size", 2));
         // A SINGLE question's header line (`Ask · Toppings`) is no bar, nor
         // is a line cut before its end.
@@ -5272,7 +5285,7 @@ pub(crate) mod tests {
     /// one render — the bar with `current` in reverse video (2 = Submit) and
     /// ` ✔` after each answered tab, then `body`.
     fn ask_frame(answered: [bool; 2], current: usize, body: &str) -> String {
-        let mut frame = String::from("\x1b[2J\x1b[H\x1b[2C\x1b[1mAsk");
+        let mut frame = String::from("\x1b[2J\x1b[H\u{2500}\u{2500}\r\x1b[2C\x1b[1B\x1b[1mAsk");
         let mut col = 6;
         let names = ["Color", "Size", "Submit"];
         for (i, name) in names.iter().enumerate() {
@@ -5501,7 +5514,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("tinyctb-ask-lc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
         let capture = dir.join("keys.bin");
-        let frame = "\x1b[2J\x1b[H\x1b[1mAsk\x1b[22m \u{b7} Size\r 1. Small\r 2. Large\r \u{2191}/\u{2193} to navigate \u{b7} enter to select \u{b7} esc to cancel\x1b[50;1H";
+        let frame = "\x1b[2J\x1b[H\u{2500}\r\x1b[2C\x1b[1B\x1b[1mAsk\x1b[22m \u{b7} Size\r 1. Small\r 2. Large\r \u{2191}/\u{2193} to navigate \u{b7} enter to select \u{b7} esc to cancel\x1b[50;1H";
         let stub = live_attach_stub(&dir, frame, "working", &capture, 2);
         std::env::set_var("TINYCTB_TEST_ATTACH", &stub);
         let outcome = inject_option_timed(
@@ -5604,5 +5617,43 @@ pub(crate) mod tests {
         // Without a dialog drawn the newer way, the quoted bar is still what
         // the older parser reads (its own rules are unchanged).
         assert!(tab_bar_state(quoted.as_bytes()).is_some());
+    }
+    /// v0.2.34: a bold `Ask…` in the conversation above an OLDER dialog (a
+    /// bold **AskUserQuestion**, say) is not the newer dialog's opening —
+    /// the `☐`/`☒` bar under it is still read. The newer drawing is known
+    /// by its whole opening (rule, next line two columns in, bold `Ask`),
+    /// and with it on screen an unfinished repaint still never falls back.
+    #[test]
+    fn a_bold_ask_in_the_conversation_does_not_hide_the_older_bar() {
+        let older = format!(
+            "\x1b[2J\x1b[H\r\x1b[2C\x1b[1B\x1b[1mAskUserQuestion\x1b[22m is the tool\r\x1b[2C\x1b[1B{}",
+            two_tab_frame("\u{2610} Size")
+        );
+        assert!(!ask_style(older.as_bytes()));
+        let read = tab_bar_state(older.as_bytes()).expect("the older bar");
+        assert_eq!((read.answered, read.unanswered), (0, 2));
+        assert_eq!(read.current.as_deref(), Some("\u{2610} Size"));
+        assert_eq!(read.current_index, Some(1));
+        // The newer dialog, cut before its repaint ends, with a `☐ … Submit`
+        // quoted above it: unreadable, not the quoted bar.
+        let newer = ask_frame([false, false], 0, ASK_SELECT_BODY).replacen(
+            "\x1b[2J\x1b[H",
+            "\x1b[2J\x1b[H\u{2190} \u{2610} old \u{2714} Submit\r\x1b[1B",
+            1,
+        );
+        assert!(ask_style(newer.as_bytes()));
+        let cut = &newer.as_bytes()[..newer.len() - "\x1b[39m\x1b[50;1H\x1b[41;3H\n".len()];
+        assert_eq!(tab_bar_state(cut), None);
+        assert_eq!(
+            tab_bar_state(newer.as_bytes()),
+            bar(0, 2, "\u{2610} Color", 0)
+        );
+        // The real opening, as captured (2.1.346).
+        assert!(ask_style(
+            "\u{2500}\u{2500}\r\x1b[2C\x1b[1B\x1b[1mAsk\x1b[8G\x1b[22mToppings".as_bytes()
+        ));
+        assert!(ask_style(
+            "\u{2500}\r\x1b[2C\x1b[1B\x1b[1mAsk\x1b[22m \u{b7} Toppings".as_bytes()
+        ));
     }
 }
