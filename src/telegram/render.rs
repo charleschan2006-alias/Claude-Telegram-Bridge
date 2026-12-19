@@ -238,13 +238,19 @@ pub(crate) const TERMINAL_VISIBILITY_BACKGROUND: &str = "background";
 pub(crate) const TERMINAL_VISIBILITY_UNVERIFIED: &str = "unverified";
 
 fn telegram_event_display_name(event: &Value) -> String {
-    event
-        .pointer("/thread/displayName")
-        .and_then(Value::as_str)
-        .or_else(|| event.pointer("/thread/name").and_then(Value::as_str))
-        .or_else(|| event.get("threadId").and_then(Value::as_str))
-        .unwrap_or("Claude session")
-        .to_string()
+    // A blank name is no name: it fell through to nothing and the phone
+    // showed an empty "🧵" line above a session that had one to show.
+    let said = |value: Option<&'_ Value>| {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    said(event.pointer("/thread/displayName"))
+        .or_else(|| said(event.pointer("/thread/name")))
+        .or_else(|| said(event.get("threadId")))
+        .unwrap_or_else(|| "Claude session".to_string())
 }
 
 /// Body of a notification. A waiting prompt carries two different things and

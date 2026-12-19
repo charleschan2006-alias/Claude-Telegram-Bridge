@@ -653,8 +653,55 @@ pub(crate) fn deliver_telegram_event(
     now: u64,
     timeout: Duration,
 ) -> Result<Value> {
-    let mut prepared = prepare_telegram_delivery(&telegram.chat_id, event)?;
+    let named = event_with_session_name(conn, event);
+    let mut prepared = prepare_telegram_delivery(&telegram.chat_id, &named)?;
     deliver_prepared_telegram_delivery(conn, telegram, &mut prepared, now, timeout)
+}
+
+/// A gate's own push (a question, an approval) is built inside the hook,
+/// which knows the session id and cwd but not what the session is called —
+/// so the phone showed a bare 36-character id above every question while the
+/// terminal showed the name the user gave it. The cache row has that name;
+/// an event that already names its session is left exactly as it is, and a
+/// lookup that fails costs the name, never the message.
+fn event_with_session_name(conn: &Connection, event: &Value) -> Value {
+    let stated = |pointer: &str| {
+        event
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    };
+    if stated("/thread/displayName") || stated("/thread/name") {
+        return event.clone();
+    }
+    let Some(thread_id) = event.get("threadId").and_then(Value::as_str) else {
+        return event.clone();
+    };
+    let name = conn
+        .query_row(
+            "SELECT name FROM threads_cache WHERE thread_id = ?1",
+            rusqlite::params![thread_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty());
+    let Some(name) = name else {
+        return event.clone();
+    };
+    let mut named = event.clone();
+    let Some(object) = named.as_object_mut() else {
+        return event.clone();
+    };
+    let thread = object.entry("thread").or_insert_with(|| json!({}));
+    match thread.as_object_mut() {
+        Some(thread) => {
+            thread.insert("displayName".to_string(), Value::String(name));
+            named
+        }
+        None => event.clone(),
+    }
 }
 
 fn deliver_prepared_telegram_delivery(
@@ -9279,6 +9326,67 @@ mod tests {
     /// A session waiting at a TERMINAL dialog beyond the recent-cache window
     /// must still make the pool — driven through the real database, past the
     /// 50-row recency cut. (An 8-hour-old dialog fell off exactly this way.)
+    #[test]
+    fn a_gates_push_is_shown_under_the_sessions_name() {
+        let conn = crate::state::create_state_db_in_memory().expect("db");
+        conn.execute(
+            "INSERT INTO threads_cache(thread_id, name, updated_at, last_seen_at, status_type, status_flags_json)
+             VALUES ('sess-named', 'Claude-Telegram-Bridge', 100, 100, 'active', '[]')",
+            [],
+        )
+        .expect("named row");
+        conn.execute(
+            "INSERT INTO threads_cache(thread_id, updated_at, last_seen_at, status_type, status_flags_json)
+             VALUES ('sess-unnamed', 100, 100, 'active', '[]')",
+            [],
+        )
+        .expect("unnamed row");
+        let question = |thread_id: &str| {
+            json!({
+                "type": "question_request",
+                "threadId": thread_id,
+                "eventKey": format!("question:{thread_id}"),
+                "lastPreview": "选一个？",
+                "thread": {"threadId": thread_id, "project": "tinyCTB", "lastPreview": "选一个？"}
+            })
+        };
+        let text = |event: &Value| {
+            prepare_telegram_delivery("999", &event_with_session_name(&conn, event))
+                .expect("prepared")
+                .payloads[0]["text"]
+                .as_str()
+                .expect("text")
+                .to_string()
+        };
+
+        // The hook's event names nothing: the cache's name fills in.
+        let named = text(&question("sess-named"));
+        assert!(named.contains("🧵 Claude-Telegram-Bridge"), "{named}");
+        assert!(!named.contains("🧵 sess-named"), "{named}");
+
+        // No name anywhere, or no cache row at all: rendered as before.
+        let unnamed = question("sess-unnamed");
+        assert_eq!(event_with_session_name(&conn, &unnamed), unnamed);
+        let unknown = question("sess-unknown");
+        assert_eq!(event_with_session_name(&conn, &unknown), unknown);
+
+        // An event that already says what it is called keeps its own words.
+        let mut stated = question("sess-named");
+        stated["thread"]["displayName"] = json!("Deploy request · abcd1234");
+        assert_eq!(event_with_session_name(&conn, &stated), stated);
+
+        // A blank display name beside a real name: the real name is shown.
+        let mut blank = question("sess-unknown");
+        blank["thread"]["displayName"] = json!("  ");
+        blank["thread"]["name"] = json!("项目会话");
+        assert!(text(&blank).contains("🧵 项目会话"), "{}", text(&blank));
+
+        // No thread object at all (an older queued event): still named.
+        let bare = json!({"type": "approval_request", "threadId": "sess-named",
+            "eventKey": "approval:x", "lastPreview": "Bash: ls"});
+        assert!(text(&bare).contains("🧵 Claude-Telegram-Bridge"));
+    }
+
     #[test]
     fn a_terminal_waiting_session_beyond_the_cache_window_is_still_listed() {
         let conn = crate::state::create_state_db_in_memory().expect("db");

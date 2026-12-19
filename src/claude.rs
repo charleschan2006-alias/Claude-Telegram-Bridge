@@ -752,6 +752,15 @@ fn parse_transcript_summary_uncached(path: &Path, now: u64) -> Result<Transcript
     let raw = fs::read_to_string(path)
         .with_context(|| format!("failed to read session transcript at {}", path.display()))?;
     let mut summary = TranscriptSummary::default();
+    // The name the user gave the session (`/rename`, `--name`) is what the
+    // terminal shows, so it is what the phone shows. Claude Code's own
+    // `ai-title` is only a stand-in for a session nobody named: phone and
+    // terminal disagreed ("断电后恢复记忆" on the phone, the user's name
+    // in the window), and a named session that never earned an ai-title
+    // showed a bare id. Latest record of each kind wins; the user's beats
+    // the guess whichever came later in the file.
+    let mut user_title: Option<String> = None;
+    let mut ai_title: Option<String> = None;
     for line in raw.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -792,9 +801,14 @@ fn parse_transcript_summary_uncached(path: &Path, now: u64) -> Result<Transcript
             }
         }
         match record_type {
+            "custom-title" => {
+                if let Some(title) = record.get("customTitle").and_then(Value::as_str) {
+                    user_title = normalized_message(Some(title));
+                }
+            }
             "ai-title" => {
                 if let Some(title) = record.get("aiTitle").and_then(Value::as_str) {
-                    summary.name = normalized_message(Some(title));
+                    ai_title = normalized_message(Some(title));
                 }
             }
             "assistant" => {
@@ -825,6 +839,7 @@ fn parse_transcript_summary_uncached(path: &Path, now: u64) -> Result<Transcript
             _ => {}
         }
     }
+    summary.name = user_title.or(ai_title);
     Ok(summary)
 }
 
@@ -6319,6 +6334,47 @@ mod tests {
         let variant = uuid.as_bytes()[19];
         assert!(matches!(variant, b'8' | b'9' | b'a' | b'b'));
         assert_ne!(uuid, generate_session_uuid().expect("uuid2"));
+    }
+
+    #[test]
+    fn the_name_the_user_gave_the_session_beats_claude_codes_own_title() {
+        let temp = TempDirGuard::new("transcript-user-title");
+        // Renamed, then Claude Code wrote its own title after: the user's
+        // name still wins, and the latest rename is the one that counts.
+        let renamed = write_transcript(
+            &temp.path,
+            "sess-renamed",
+            &[
+                json!({"type": "custom-title", "customTitle": "mahjong-日麻ai训练 (2)", "sessionId": "sess-renamed"}),
+                json!({"type": "custom-title", "customTitle": "mahjong-日麻ai训练", "sessionId": "sess-renamed"}),
+                json!({"type": "agent-name", "agentName": "mahjong-日麻ai训练", "sessionId": "sess-renamed"}),
+                json!({"type": "ai-title", "aiTitle": "断电后恢复记忆", "sessionId": "sess-renamed"}),
+            ],
+        );
+        let summary = parse_transcript_summary(&renamed, u64::MAX).expect("summary");
+        assert_eq!(summary.name.as_deref(), Some("mahjong-日麻ai训练"));
+
+        // Named but never given an ai-title: the name, not nothing.
+        let named_only = write_transcript(
+            &temp.path,
+            "sess-named",
+            &[
+                json!({"type": "custom-title", "customTitle": "cchess-象棋ai训练", "sessionId": "sess-named"}),
+            ],
+        );
+        let summary = parse_transcript_summary(&named_only, u64::MAX).expect("summary");
+        assert_eq!(summary.name.as_deref(), Some("cchess-象棋ai训练"));
+
+        // Never named: Claude Code's title is still used.
+        let unnamed = write_transcript(
+            &temp.path,
+            "sess-unnamed",
+            &[
+                json!({"type": "ai-title", "aiTitle": "Fix the parser", "sessionId": "sess-unnamed"}),
+            ],
+        );
+        let summary = parse_transcript_summary(&unnamed, u64::MAX).expect("summary");
+        assert_eq!(summary.name.as_deref(), Some("Fix the parser"));
     }
 
     #[test]
