@@ -9,7 +9,16 @@
   },
   "claude": {
     "permissionMode": "bypassPermissions",
-    "sessionScanLimit": 50
+    "sessionScanLimit": 50,
+    "approvalTools": [],
+    "headlessApprovalTools": [
+      "Bash",
+      "Write",
+      "Edit",
+      "MultiEdit",
+      "NotebookEdit"
+    ],
+    "approvalTimeoutSeconds": 300
   },
   "projects": [
     {
